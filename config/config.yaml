@@ -9,6 +9,17 @@ model:
   iou_threshold: 0.50
   image_size: 640
 
+inference:
+  # PC keeps the existing Ultralytics/Torchreid path. Atlas uses OM + pyACL.
+  backend: "torch"
+
+ascend:
+  device_id: 0
+  # These are project-relative OM paths; conversion output may be overridden here.
+  yolo_model: "weights/atlas/yolov8n.om"
+  reid_model: "weights/atlas/osnet_x0_25.om"
+  reid_dynamic_batches: [1, 2, 4, 8]
+
 runtime:
   num_workers: 0
   log_level: "INFO"
