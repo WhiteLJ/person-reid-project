@@ -3,11 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 import unittest
+from dataclasses import replace
 
 import cv2
 import numpy as np
 
-from src.config import FaceIdentityConfig
+from src.config import FaceIdentityConfig, ReIDConfig, ReIDQualityConfig
 from src.database import GalleryRepository
 from src.face_identity import (
     align_face,
@@ -98,6 +99,31 @@ class FacePreprocessingTests(unittest.TestCase):
         self.assertGreaterEqual(len(detections), 1)
         self.assertGreaterEqual(detections[0].confidence, 0.99)
 
+    def test_scrfd_anchor_center_uses_grid_origin_without_half_stride(self) -> None:
+        outputs = []
+        for stride in (8, 16, 32):
+            grid = 320 // stride
+            count = grid * grid * 2
+            score = np.zeros((1, count, 1), dtype=np.float32)
+            box = np.zeros((1, count, 4), dtype=np.float32)
+            kps = np.zeros((1, count, 10), dtype=np.float32)
+            if stride == 8:
+                score[0, 0, 0] = 0.99
+                box[0, 0] = 2.0
+                kps[0, 0] = 1.0
+            outputs.append(score)
+            outputs.append(box)
+            outputs.append(kps)
+        ordered = [
+            outputs[0], outputs[3], outputs[6],
+            outputs[1], outputs[4], outputs[7],
+            outputs[2], outputs[5], outputs[8],
+        ]
+        detections = decode_scrfd_outputs(ordered, nms_threshold=1.0)
+        first = detections[0]
+        self.assertEqual(first.bbox, (-16.0, -16.0, 16.0, 16.0))
+        np.testing.assert_allclose(first.landmarks[0], (8.0, 8.0))
+
 
 class FaceCacheAndCoordinatorTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -110,8 +136,46 @@ class FaceCacheAndCoordinatorTests(unittest.TestCase):
         backend = _FakeFaceBackend(_embedding())
         cache.update_one(self.frame, (self.track,), 1, backend, self.config, priority_track_ids=(1,))
         self.assertEqual(cache.detector_calls, 1)
-        cache.update_one(self.frame, (self.track,), 2, backend, self.config, priority_track_ids=(1,))
+
+    def test_active_enrichment_uses_low_frequency_for_negative_face_result(self) -> None:
+        cache = FaceTrackCache()
+        config = replace(
+            self.config,
+            negative_cache_frames=1,
+            active_enrichment_interval_frames=50,
+        )
+        backend = _FakeFaceBackend(None)
+        cache.update_one(
+            self.frame,
+            (self.track,),
+            1,
+            backend,
+            config,
+            priority_track_ids=(1,),
+            active_enrichment_track_ids=(1,),
+        )
+        cache.update_one(
+            self.frame,
+            (self.track,),
+            2,
+            backend,
+            config,
+            priority_track_ids=(1,),
+            active_enrichment_track_ids=(1,),
+        )
         self.assertEqual(cache.detector_calls, 1)
+
+    def test_cache_removes_missing_track_before_id_reuse(self) -> None:
+        cache = FaceTrackCache()
+        backend = _FakeFaceBackend(_embedding())
+        cache.update_one(self.frame, (self.track,), 1, backend, self.config, priority_track_ids=(1,))
+        cache.begin_frame((), 2)
+        replacement = Track(1, (0, 0, 100, 180), 0.99, 0)
+        self.assertIsNone(cache.observation(1, 2, self.config.cache_max_age_frames))
+        cache.update_one(self.frame, (replacement,), 2, backend, self.config, priority_track_ids=(1,))
+        self.assertIsNotNone(cache.observation(1, 2, self.config.cache_max_age_frames))
+        cache.update_one(self.frame, (self.track,), 2, backend, self.config, priority_track_ids=(1,))
+        self.assertEqual(cache.detector_calls, 2)
 
     def test_face_only_recognition_creates_body_session_target(self) -> None:
         gallery = TargetGallery()
@@ -131,6 +195,80 @@ class FaceCacheAndCoordinatorTests(unittest.TestCase):
         self.assertIsNotNone(target)
         self.assertEqual(len(target.reference_embeddings), 1)
         self.assertEqual(len(person.face_reference_embeddings), 1)
+
+    def test_face_confirmation_does_not_count_same_cached_observation_twice(self) -> None:
+        gallery = TargetGallery()
+        person = gallery.create_external_identity(None, face_embedding=_embedding())
+        gallery.update_recognition_enabled(person.person_id, True)
+        manager = TargetManager()
+        cache = FaceTrackCache()
+        config = replace(
+            self.config,
+            inference_interval_frames=1,
+            recognition_confirmation_hits=2,
+        )
+        backend = _FakeFaceBackend(_embedding())
+        cache.update_one(self.frame, (self.track,), 1, backend, config, priority_track_ids=(1,))
+        coordinator = PersonFaceRecognitionCoordinator(
+            manager, gallery, cache, config, _FakeBodyExtractor(), body_config=type("BodyConfig", (), {})()
+        )
+        self.assertEqual(coordinator.process_frame(self.frame, (self.track,), 1), [])
+        self.assertEqual(coordinator.process_frame(self.frame, (self.track,), 2), [])
+        cache.update_one(self.frame, (self.track,), 2, backend, config, priority_track_ids=(1,))
+        self.assertEqual(len(coordinator.process_frame(self.frame, (self.track,), 2)), 1)
+
+    def test_face_recognition_body_quality_rejection_keeps_target_unbound(self) -> None:
+        gallery = TargetGallery()
+        person = gallery.create_external_identity(None, face_embedding=_embedding())
+        gallery.update_recognition_enabled(person.person_id, True)
+        manager = TargetManager()
+        cache = FaceTrackCache()
+        cache.update_one(
+            self.frame,
+            (self.track,),
+            1,
+            _FakeFaceBackend(_embedding()),
+            self.config,
+            priority_track_ids=(1,),
+        )
+        body_config = ReIDConfig("test", Path("test"), 256, 128, 10, 10)
+        coordinator = PersonFaceRecognitionCoordinator(
+            manager,
+            gallery,
+            cache,
+            self.config,
+            _FakeBodyExtractor(),
+            body_config=body_config,
+            body_quality_config=ReIDQualityConfig(),
+        )
+        self.assertEqual(coordinator.process_frame(self.frame, (self.track,), 1), [])
+        self.assertIsNone(manager.target_for_track(1))
+
+    def test_global_gallery_recognition_switch_disables_face_recognition(self) -> None:
+        gallery = TargetGallery()
+        person = gallery.create_external_identity(None, face_embedding=_embedding())
+        gallery.update_recognition_enabled(person.person_id, True)
+        manager = TargetManager()
+        cache = FaceTrackCache()
+        cache.update_one(
+            self.frame,
+            (self.track,),
+            1,
+            _FakeFaceBackend(_embedding()),
+            self.config,
+            priority_track_ids=(1,),
+        )
+        coordinator = PersonFaceRecognitionCoordinator(
+            manager,
+            gallery,
+            cache,
+            self.config,
+            _FakeBodyExtractor(),
+            body_config=type("BodyConfig", (), {})(),
+            recognition_config=type("RecognitionConfig", (), {"enabled": False})(),
+        )
+        self.assertEqual(coordinator.process_frame(self.frame, (self.track,), 1), [])
+        self.assertIsNone(manager.target_for_track(1))
 
     def test_face_recovery_does_not_depend_on_recognition_enabled(self) -> None:
         gallery = TargetGallery()

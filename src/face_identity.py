@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from .config import FaceIdentityConfig
+from .gallery_snapshot import crop_track_from_frame
 
 
 ARC_FACE_TEMPLATE = np.asarray(
@@ -143,7 +144,10 @@ def decode_scrfd_outputs(
             raise ValueError("SCRFD score/box/landmark output counts differ")
         centers = np.asarray(
             [
-                ((x + 0.5) * stride, (y + 0.5) * stride)
+                # SCRFD/InsightFace anchor centers are grid origins.  The
+                # project models are exported with the same convention; do
+                # not apply a half-stride offset here.
+                (x * stride, y * stride)
                 for y in range(grid)
                 for x in range(grid)
                 for _ in range(anchors)
@@ -205,6 +209,8 @@ class OnnxFaceBackend:
         self.recognizer_ms = 0.0
         self.last_detector_ms = 0.0
         self.last_recognizer_ms = 0.0
+        self.detector_calls = 0
+        self.recognizer_calls = 0
 
     def _run_detector(self, tensor: np.ndarray) -> Sequence[np.ndarray]:
         name = self.detector.get_inputs()[0].name
@@ -231,6 +237,7 @@ class OnnxFaceBackend:
         )
         self.last_detector_ms = (perf_counter() - started) * 1000.0
         self.detector_ms += self.last_detector_ms
+        self.detector_calls += 1
         return _restore_detections(detections, scale, padding, image.shape[:2])
 
     def extract_aligned(self, image: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
@@ -239,6 +246,7 @@ class OnnxFaceBackend:
         embedding = self._run_recognizer(preprocess_arcface(align_face(image, landmarks)))
         self.last_recognizer_ms = (perf_counter() - started) * 1000.0
         self.recognizer_ms += self.last_recognizer_ms
+        self.recognizer_calls += 1
         return embedding
 
     def extract_best_from_person_crop(
@@ -359,4 +367,20 @@ def _validate_image(image: np.ndarray) -> None:
         raise ValueError("image must be non-empty")
     if not np.isfinite(image).all():
         raise ValueError("image contains non-finite values")
+
+
+def crop_person_face_roi(
+    frame: np.ndarray,
+    person_bbox: Sequence[float],
+    top_ratio: float,
+) -> np.ndarray:
+    """Crop the same upper-person ROI used by live and manual Face paths."""
+
+    if not np.isfinite(float(top_ratio)) or not 0.0 < float(top_ratio) <= 1.0:
+        raise ValueError("top_ratio must be in (0, 1]")
+    person_crop = crop_track_from_frame(frame, person_bbox)
+    top_height = max(1, int(round(person_crop.shape[0] * float(top_ratio))))
+    roi = person_crop[:top_height]
+    _validate_image(roi)
+    return roi
 

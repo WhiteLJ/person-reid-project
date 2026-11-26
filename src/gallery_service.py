@@ -45,6 +45,7 @@ class GalleryPersistenceService:
         self._explicitly_enrolled_target_ids: set[int] = set()
         self._post_recovery_blocked: set[int] = set()
         self._stable_active_frames: dict[int, int] = {}
+        self._runtime_targets_by_id: dict[int, SessionTarget] = {}
 
     def load(self) -> tuple[GalleryPerson, ...]:
         """Restore people only; never restore old SessionTarget mappings."""
@@ -55,7 +56,24 @@ class GalleryPersistenceService:
         self._explicitly_enrolled_target_ids.clear()
         self._post_recovery_blocked.clear()
         self._stable_active_frames.clear()
+        self._runtime_targets_by_id.clear()
         return self.gallery.all_people()
+
+    def is_explicitly_enrolled(self, target_id: int) -> bool:
+        """Whether this runtime target was explicitly saved by the user."""
+
+        return int(target_id) in self._explicitly_enrolled_target_ids
+
+    def face_enrichment_allowed(self, target_id: int) -> bool:
+        """Return whether active Face evidence may be persisted now."""
+
+        target_id = int(target_id)
+        if target_id not in self._explicitly_enrolled_target_ids:
+            return False
+        runtime_target = self._runtime_targets_by_id.get(target_id)
+        if runtime_target is not None and runtime_target.state is not TargetState.ACTIVE:
+            return False
+        return target_id not in self._post_recovery_blocked
 
     def enroll(self, session_target: SessionTarget) -> GalleryPerson:
         """Enroll and persist a target, rolling back only a new person on error."""
@@ -158,6 +176,12 @@ class GalleryPersistenceService:
                 person_id,
             )
             return False
+        if not self.face_enrichment_allowed(target_id):
+            LOGGER.debug(
+                "GALLERY_FACE_ENRICHMENT_SKIPPED person=%d reason=runtime_safety_gate",
+                person_id,
+            )
+            return False
         candidate = np.asarray(face_embedding, dtype=np.float32)
         if candidate.ndim != 1:
             return False
@@ -243,6 +267,7 @@ class GalleryPersistenceService:
         """Advance the in-memory post-recovery enrichment cooldown."""
 
         targets_by_id = {target.target_id: target for target in targets}
+        self._runtime_targets_by_id = dict(targets_by_id)
         for target_id in list(self._explicitly_enrolled_target_ids):
             if target_id not in targets_by_id:
                 self._explicitly_enrolled_target_ids.discard(target_id)

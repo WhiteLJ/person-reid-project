@@ -55,6 +55,8 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(config.face_identity.enabled)
         self.assertEqual(config.face_identity.detector_input_size, 320)
         self.assertEqual(config.face_identity.max_live_tracks_per_frame, 1)
+        self.assertEqual(config.face_identity.pending_max_age_frames, 30)
+        self.assertEqual(config.face_identity.active_enrichment_interval_frames, 50)
         self.assertEqual(
             config.ascend.face_detector_model,
             Path("weights/atlas/face_det_2.5g.om").resolve(),

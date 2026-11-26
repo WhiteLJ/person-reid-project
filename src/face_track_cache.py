@@ -10,9 +10,8 @@ from typing import Any, Collection, Sequence
 import numpy as np
 
 from .config import FaceIdentityConfig
-from .face_identity import FaceObservation
+from .face_identity import FaceObservation, crop_person_face_roi
 from .models import Track
-from .gallery_snapshot import crop_track_from_frame
 
 
 LOGGER = getLogger(__name__)
@@ -76,34 +75,77 @@ class FaceTrackCache:
         backend: Any,
         config: FaceIdentityConfig,
         priority_track_ids: Collection[int] = (),
+        *,
+        active_enrichment_track_ids: Collection[int] = (),
+        maintain_lifecycle: bool = True,
     ) -> int | None:
-        """Run at most one new Face detector/recognizer task this frame."""
+        """Run the configured bounded number of new Face tasks this frame.
 
-        self.begin_frame(tracks, frame_index)
+        ``maintain_lifecycle`` keeps the old direct-call API useful for small
+        callers/tests.  The runtime calls :meth:`begin_frame` explicitly every
+        frame and disables this compatibility path so cache lifetime is not
+        accidentally tied to whether a Face task happened to run.
+        """
+
+        if maintain_lifecycle:
+            self.begin_frame(tracks, frame_index)
         by_id = {track.track_id: track for track in tracks}
-        ordered_ids = [track_id for track_id in priority_track_ids if track_id in by_id]
+        active_ids = {int(track_id) for track_id in active_enrichment_track_ids}
+        ordered_ids = list(
+            dict.fromkeys(int(track_id) for track_id in priority_track_ids if track_id in by_id)
+        )
+        max_tasks = max(1, int(config.max_live_tracks_per_frame))
+        processed_track_id: int | None = None
+        processed = 0
         for track_id in ordered_ids:
+            if processed >= max_tasks:
+                break
             entry = self._entries[track_id]
             if entry.last_attempt_frame is not None:
                 age = frame_index - entry.last_attempt_frame
                 if entry.observation is None:
-                    if age < config.negative_cache_frames:
+                    interval = (
+                        config.active_enrichment_interval_frames
+                        if track_id in active_ids
+                        else config.negative_cache_frames
+                    )
+                    if age < interval:
                         continue
-                elif age < config.inference_interval_frames:
-                    continue
+                else:
+                    interval = (
+                        config.active_enrichment_interval_frames
+                        if track_id in active_ids
+                        else config.inference_interval_frames
+                    )
+                    if age < interval:
+                        continue
             entry.last_attempt_frame = frame_index
             track = by_id[track_id]
+            before_detector = getattr(backend, "detector_calls", None)
+            before_recognizer = getattr(backend, "recognizer_calls", None)
+            started = perf_counter()
             try:
-                crop = crop_track_from_frame(frame, track.bbox)
-                top_height = max(1, int(round(crop.shape[0] * config.person_roi_top_ratio)))
-                crop = crop[:top_height]
-                started = perf_counter()
+                crop = crop_person_face_roi(
+                    frame,
+                    track.bbox,
+                    config.person_roi_top_ratio,
+                )
                 observation = backend.extract_best_from_person_crop(
                     crop, track_id=track_id, frame_index=frame_index
                 )
                 self.face_inference_ms += (perf_counter() - started) * 1000.0
-                self.detector_calls += 1
-                self.recognizer_calls += int(observation is not None)
+                after_detector = getattr(backend, "detector_calls", None)
+                after_recognizer = getattr(backend, "recognizer_calls", None)
+                self.detector_calls += (
+                    max(0, int(after_detector) - int(before_detector))
+                    if before_detector is not None and after_detector is not None
+                    else 1
+                )
+                self.recognizer_calls += (
+                    max(0, int(after_recognizer) - int(before_recognizer))
+                    if before_recognizer is not None and after_recognizer is not None
+                    else int(observation is not None)
+                )
                 self.face_detector_ms += float(getattr(backend, "last_detector_ms", 0.0))
                 self.face_recognizer_ms += float(getattr(backend, "last_recognizer_ms", 0.0))
             except Exception:
@@ -115,13 +157,25 @@ class FaceTrackCache:
                     track_id,
                     frame_index,
                 )
-                self.face_inference_ms += 0.0
+                self.face_inference_ms += (perf_counter() - started) * 1000.0
+                after_detector = getattr(backend, "detector_calls", None)
+                after_recognizer = getattr(backend, "recognizer_calls", None)
+                if before_detector is not None and after_detector is not None:
+                    self.detector_calls += max(
+                        0, int(after_detector) - int(before_detector)
+                    )
+                if before_recognizer is not None and after_recognizer is not None:
+                    self.recognizer_calls += max(
+                        0, int(after_recognizer) - int(before_recognizer)
+                    )
                 observation = None
             entry.observation = observation
             entry.last_valid_frame = frame_index if observation is not None else None
             self.cache_misses += 1
-            return track_id
-        return None
+            processed += 1
+            if processed_track_id is None:
+                processed_track_id = track_id
+        return processed_track_id
 
     def forget(self, track_ids: Collection[int]) -> None:
         for track_id in track_ids:

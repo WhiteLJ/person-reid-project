@@ -126,7 +126,9 @@ class FaceIdentityConfig:
     inference_interval_frames: int = 5
     cache_max_age_frames: int = 15
     negative_cache_frames: int = 10
+    pending_max_age_frames: int = 30
     max_live_tracks_per_frame: int = 1
+    active_enrichment_interval_frames: int = 50
     max_reference_embeddings: int = 5
     duplicate_similarity_threshold: float = 0.95
     face_dominant_height_ratio: float = 0.35
@@ -585,7 +587,11 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
         "inference_interval_frames": int(face_identity.get("inference_interval_frames", 5)),
         "cache_max_age_frames": int(face_identity.get("cache_max_age_frames", 15)),
         "negative_cache_frames": int(face_identity.get("negative_cache_frames", 10)),
+        "pending_max_age_frames": int(face_identity.get("pending_max_age_frames", 30)),
         "max_live_tracks_per_frame": int(face_identity.get("max_live_tracks_per_frame", 1)),
+        "active_enrichment_interval_frames": int(
+            face_identity.get("active_enrichment_interval_frames", 50)
+        ),
         "max_reference_embeddings": int(face_identity.get("max_reference_embeddings", 5)),
         "duplicate_similarity_threshold": float(face_identity.get("duplicate_similarity_threshold", 0.95)),
         "face_dominant_height_ratio": float(face_identity.get("face_dominant_height_ratio", 0.35)),
@@ -600,6 +606,7 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
         raise ValueError("face_identity.match_margin must be non-negative")
     for name in ("min_face_width", "min_face_height", "inference_interval_frames",
                  "cache_max_age_frames", "negative_cache_frames",
+                 "pending_max_age_frames", "active_enrichment_interval_frames",
                  "max_live_tracks_per_frame", "max_reference_embeddings",
                  "recovery_confirmation_hits", "recognition_confirmation_hits"):
         if face_values[name] < 1:

@@ -22,7 +22,7 @@ from src.gallery import TargetGallery, format_person_id
 from src.gallery_recognition import GalleryRecognitionCoordinator
 from src.gallery_service import GalleryPersistenceService
 from src.gallery_snapshot import crop_track_from_frame, encode_snapshot_image
-from src.face_identity import OnnxFaceBackend
+from src.face_identity import OnnxFaceBackend, crop_person_face_roi
 from src.face_track_cache import FaceTrackCache
 from src.person_face_recovery import PersonFaceRecoveryCoordinator
 from src.person_face_recognition import PersonFaceRecognitionCoordinator
@@ -149,6 +149,7 @@ class RuntimeWorker(QObject):
         self._last_fps = 0.0
         self._frame_times: deque[float] = deque(maxlen=30)
         self._last_face_stats_log_frame = -1
+        self._face_enrichment_observation_frames: dict[tuple[int, int], int] = {}
         self._next_source_reconnect_at = 0.0
         self._source_failure_status_sent = False
         self._paused = False
@@ -347,6 +348,8 @@ class RuntimeWorker(QObject):
                 body_extractor=self._reid_extractor,
                 body_config=config.reid,
                 person_class_id=config.model.person_class_id,
+                body_quality_config=config.reid_quality,
+                recognition_config=config.gallery_recognition,
             )
         self._vehicle_recovery = VehicleRecoveryCoordinator(
             target_manager=self._vehicle_manager,
@@ -407,6 +410,10 @@ class RuntimeWorker(QObject):
         self._person_tracks = tuple(result.person_tracks)
         self._vehicle_tracks = tuple(result.vehicle_tracks)
 
+        # Face cache lifetime is a per-frame concern, not a side effect of
+        # whether this frame happened to receive a Face inference task.
+        self._face_cache.begin_frame(self._person_tracks, self._frame_index)
+
         face_track_ids = self._face_priority_track_ids()
         if self._face_backend is not None and face_track_ids:
             self._face_cache.update_one(
@@ -416,6 +423,8 @@ class RuntimeWorker(QObject):
                 self._face_backend,
                 self.config.face_identity,
                 priority_track_ids=face_track_ids,
+                active_enrichment_track_ids=self._face_active_enrichment_track_ids(),
+                maintain_lifecycle=False,
             )
 
         guard_result = self._person_guard.process_frame(
@@ -497,12 +506,13 @@ class RuntimeWorker(QObject):
                     self._person_service.bootstrap_body_features(
                         match.person_id, match.body_embedding
                     )
-                self._person_service.enrich_face_reference(
-                    match.person_id, match.face_embedding
-                )
         face_protected_track_ids = {
             match.candidate.track_id for match in face_recognized_people
         }
+        if self._person_face_recognition is not None:
+            face_protected_track_ids |= set(
+                self._person_face_recognition.protected_track_ids
+            )
         recognized_people = self._person_recognition.process_frame(
             frame,
             self._person_tracks,
@@ -598,22 +608,40 @@ class RuntimeWorker(QObject):
         ):
             return ()
         ids: list[int] = []
+        has_face_recovery_target = False
         for target in self._person_manager.lost_targets():
             person = self._person_gallery.person_for_session_target(target.target_id)
             if person is not None and person.has_face_features:
-                ids.extend(track.track_id for track in self._person_tracks)
+                has_face_recovery_target = True
+        if has_face_recovery_target:
+            ids.extend(
+                track.track_id
+                for track in self._person_manager.recovery_candidates(self._person_tracks)
+                if track.class_id == self.config.model.person_class_id
+            )
         if self._person_face_recognition is not None:
             ids.extend(
                 self._person_face_recognition.eligible_track_ids(
                     self._person_tracks, self._frame_index
                 )
             )
+        ids.extend(self._face_active_enrichment_track_ids())
+        return tuple(dict.fromkeys(ids))
+
+    def _face_active_enrichment_track_ids(self) -> tuple[int, ...]:
+        if self._person_manager is None or self._person_gallery is None or self._person_service is None:
+            return ()
+        ids: list[int] = []
+        visible = {track.track_id for track in self._person_tracks}
         for target in self._person_manager.active_targets():
-            if target.current_track_id is None:
+            track_id = target.current_track_id
+            if track_id is None or track_id not in visible:
+                continue
+            if not self._person_service.is_explicitly_enrolled(target.target_id):
                 continue
             person = self._person_gallery.person_for_session_target(target.target_id)
-            if person is not None and person.has_face_features:
-                ids.append(target.current_track_id)
+            if person is not None:
+                ids.append(track_id)
         return tuple(dict.fromkeys(ids))
 
     def _enrich_active_person_faces(self) -> None:
@@ -625,6 +653,8 @@ class RuntimeWorker(QObject):
             person = self._person_gallery.person_for_session_target(target.target_id)
             if person is None:
                 continue
+            if not self._person_service.is_explicitly_enrolled(target.target_id):
+                continue
             observation = self._face_cache.observation(
                 target.current_track_id,
                 self._frame_index,
@@ -632,9 +662,20 @@ class RuntimeWorker(QObject):
             )
             if observation is None:
                 continue
+            observation_frame = (
+                self._frame_index
+                if observation.frame_index is None
+                else int(observation.frame_index)
+            )
+            enrichment_key = (person.person_id, target.target_id)
+            if self._face_enrichment_observation_frames.get(enrichment_key) == observation_frame:
+                continue
+            if not self._person_service.face_enrichment_allowed(target.target_id):
+                continue
             self._person_service.enrich_face_reference(
                 person.person_id, observation.embedding
             )
+            self._face_enrichment_observation_frames[enrichment_key] = observation_frame
 
     def _person_face_backend_unavailable(self) -> bool:
         return (
@@ -1309,7 +1350,11 @@ class RuntimeWorker(QObject):
                 face_embedding = None
                 if self._face_backend is not None:
                     try:
-                        face_crop = crop_track_from_frame(frozen, track.bbox)
+                        face_crop = crop_person_face_roi(
+                            frozen,
+                            track.bbox,
+                            self.config.face_identity.person_roi_top_ratio,
+                        )
                         observation = self._face_backend.extract_best_from_person_crop(
                             face_crop,
                             track_id=track.track_id,

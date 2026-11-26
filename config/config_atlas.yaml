@@ -74,7 +74,9 @@ face_identity:
   inference_interval_frames: 5
   cache_max_age_frames: 15
   negative_cache_frames: 10
+  pending_max_age_frames: 30
   max_live_tracks_per_frame: 1
+  active_enrichment_interval_frames: 50
   max_reference_embeddings: 5
   duplicate_similarity_threshold: 0.95
   face_dominant_height_ratio: 0.35

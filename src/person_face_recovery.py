@@ -33,6 +33,13 @@ class FaceRecoveryMatch:
     modality: str = "face"
 
 
+@dataclass
+class _PendingFaceRecovery:
+    hits: int
+    first_frame: int
+    last_observation_frame: int
+
+
 class PersonFaceRecoveryCoordinator:
     def __init__(
         self,
@@ -48,7 +55,7 @@ class PersonFaceRecoveryCoordinator:
         self.face_cache = face_cache
         self.config = config
         self.person_class_id = person_class_id
-        self._pending: dict[tuple[int, int], int] = {}
+        self._pending: dict[tuple[int, int], _PendingFaceRecovery] = {}
         self.last_recovered_track_ids: frozenset[int] = frozenset()
         self.recovered_count = 0
 
@@ -56,6 +63,15 @@ class PersonFaceRecoveryCoordinator:
         ids = {int(value) for value in target_ids}
         for key in tuple(self._pending):
             if key[0] in ids:
+                del self._pending[key]
+
+    def notify_gallery_changed(self) -> None:
+        """Drop pending pairs whose target no longer has a valid Face identity."""
+
+        for key in tuple(self._pending):
+            target = self.target_manager.targets.get(key[0])
+            person = self.gallery.person_for_session_target(key[0])
+            if target is None or person is None or not person.has_face_features:
                 del self._pending[key]
 
     def process_frame(
@@ -72,9 +88,8 @@ class PersonFaceRecoveryCoordinator:
             )
         visible = [track for track in tracks if track.class_id == self.person_class_id]
         candidates: list[FaceRecoveryCandidate] = []
-        for track in visible:
-            if self.target_manager.target_for_track(track.track_id) is not None:
-                continue
+        legal_candidates = self.target_manager.recovery_candidates(visible)
+        for track in legal_candidates:
             observation = self.face_cache.observation(
                 track.track_id, frame_index, self.config.cache_max_age_frames
             )
@@ -86,6 +101,11 @@ class PersonFaceRecoveryCoordinator:
             if person is not None and person.has_face_features:
                 targets.append(target)
         if not targets or not candidates:
+            visible_ids = {candidate.track.track_id for candidate in candidates}
+            valid_target_ids = {target.target_id for target in targets}
+            for key in tuple(self._pending):
+                if key[0] not in valid_target_ids or key[1] not in visible_ids:
+                    del self._pending[key]
             return []
 
         matches = _assign_face_matches(
@@ -99,9 +119,31 @@ class PersonFaceRecoveryCoordinator:
         accepted_keys = {(match.target_id, match.candidate.track.track_id) for match in matches}
         for match in matches:
             key = (match.target_id, match.candidate.track.track_id)
-            hits = self._pending.get(key, 0) + 1
-            if hits < self.config.recovery_confirmation_hits:
-                self._pending[key] = hits
+            observation = self.face_cache.observation(
+                match.candidate.track.track_id,
+                frame_index,
+                self.config.cache_max_age_frames,
+            )
+            if observation is None:
+                self._pending.pop(key, None)
+                continue
+            observation_frame = (
+                frame_index
+                if observation.frame_index is None
+                else int(observation.frame_index)
+            )
+            pending = self._pending.get(key)
+            if pending is None:
+                pending = _PendingFaceRecovery(
+                    hits=1,
+                    first_frame=frame_index,
+                    last_observation_frame=observation_frame,
+                )
+                self._pending[key] = pending
+            elif observation_frame > pending.last_observation_frame:
+                pending.hits += 1
+                pending.last_observation_frame = observation_frame
+            if pending.hits < self.config.recovery_confirmation_hits:
                 continue
             target = self.target_manager.targets.get(match.target_id)
             if target is None or target.state is not TargetState.LOST:
@@ -120,7 +162,8 @@ class PersonFaceRecoveryCoordinator:
             accepted.append(match)
             self.recovered_count += 1
         for key in tuple(self._pending):
-            if key[1] not in {candidate.track.track_id for candidate in candidates}:
+            pending = self._pending[key]
+            if key not in accepted_keys or frame_index - pending.first_frame > self.config.pending_max_age_frames:
                 del self._pending[key]
         self.last_recovered_track_ids = frozenset(
             match.candidate.track.track_id for match in accepted
