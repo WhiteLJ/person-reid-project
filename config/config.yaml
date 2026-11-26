@@ -22,6 +22,8 @@ ascend:
   # Prepared for Atlas Vehicle runtime integration; not loaded by PC7/Atlas1.
   vehicle_reid_model: "weights/atlas/vehicle_sbs_r50_ibn.om"
   vehicle_reid_dynamic_batches: [1, 2, 4, 8]
+  face_detector_model: "weights/atlas/face_det_2.5g.om"
+  face_recognizer_model: "weights/atlas/face_w600k_r50.om"
 
 runtime:
   num_workers: 0
@@ -51,6 +53,29 @@ reid:
   image_width: 128
   min_crop_width: 40
   min_crop_height: 100
+
+face_identity:
+  enabled: true
+  detector_onnx: "weights/face/det_2.5g.onnx"
+  recognizer_onnx: "weights/face/w600k_r50.onnx"
+  detector_input_size: 320
+  detection_threshold: 0.60
+  nms_threshold: 0.40
+  min_face_width: 32
+  min_face_height: 32
+  min_sharpness: 40.0
+  person_roi_top_ratio: 0.60
+  match_threshold: 0.45
+  match_margin: 0.05
+  recovery_confirmation_hits: 1
+  recognition_confirmation_hits: 1
+  inference_interval_frames: 5
+  cache_max_age_frames: 15
+  negative_cache_frames: 10
+  max_live_tracks_per_frame: 1
+  max_reference_embeddings: 5
+  duplicate_similarity_threshold: 0.95
+  face_dominant_height_ratio: 0.35
 
 vehicle_reid:
   # PC7 formal Torch path; Atlas Vehicle runtime remains a later stage.

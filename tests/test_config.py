@@ -52,6 +52,17 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(config.tracking.persist)
         self.assertAlmostEqual(config.selection.min_iou, 0.20)
         self.assertEqual(config.reid.model_name, "osnet_x0_25")
+        self.assertTrue(config.face_identity.enabled)
+        self.assertEqual(config.face_identity.detector_input_size, 320)
+        self.assertEqual(config.face_identity.max_live_tracks_per_frame, 1)
+        self.assertEqual(
+            config.ascend.face_detector_model,
+            Path("weights/atlas/face_det_2.5g.om").resolve(),
+        )
+        self.assertEqual(
+            config.ascend.face_recognizer_model,
+            Path("weights/atlas/face_w600k_r50.om").resolve(),
+        )
         self.assertEqual(
             config.reid.weight,
             Path("weights/reid/osnet_x0_25_msmt17.pth").resolve(),

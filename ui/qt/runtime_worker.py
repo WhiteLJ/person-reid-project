@@ -21,7 +21,11 @@ from src.frame_source import FrameSource, SourceReadStatus
 from src.gallery import TargetGallery, format_person_id
 from src.gallery_recognition import GalleryRecognitionCoordinator
 from src.gallery_service import GalleryPersistenceService
-from src.gallery_snapshot import encode_snapshot_image
+from src.gallery_snapshot import crop_track_from_frame, encode_snapshot_image
+from src.face_identity import OnnxFaceBackend
+from src.face_track_cache import FaceTrackCache
+from src.person_face_recovery import PersonFaceRecoveryCoordinator
+from src.person_face_recognition import PersonFaceRecognitionCoordinator
 from src.models import Track
 from src.reid import ReIDExtractor
 from src.reid_frame_cache import ReIDFrameCache
@@ -108,6 +112,7 @@ class RuntimeWorker(QObject):
         self._ascend_runtime: AscendRuntime | None = None
         self._tracking_pipeline: Any = None
         self._reid_extractor: Any = None
+        self._face_backend: Any = None
         self._vehicle_reid_extractor: Any = None
         self._person_manager: TargetManager | None = None
         self._vehicle_manager: TargetManager | None = None
@@ -121,6 +126,8 @@ class RuntimeWorker(QObject):
         self._person_recovery: TargetRecoveryCoordinator | None = None
         self._vehicle_recovery: VehicleRecoveryCoordinator | None = None
         self._person_recognition: GalleryRecognitionCoordinator | None = None
+        self._person_face_recovery: PersonFaceRecoveryCoordinator | None = None
+        self._person_face_recognition: PersonFaceRecognitionCoordinator | None = None
         self._vehicle_recognition: VehicleGalleryRecognitionCoordinator | None = None
         self._vehicle_plate: VehiclePlateCoordinator | None = None
         self._vehicle_plate_ocr_worker: VehiclePlateOCRWorker | None = None
@@ -131,6 +138,7 @@ class RuntimeWorker(QObject):
         self._next_external_import_id = 1
         self._person_guard: ActiveIdentityGuard | None = None
         self._person_cache = ReIDFrameCache()
+        self._face_cache = FaceTrackCache()
         self._vehicle_cache = ReIDFrameCache()
         self._vehicle_class_ids: tuple[int, ...] = ()
         self._frame_index = -1
@@ -140,6 +148,7 @@ class RuntimeWorker(QObject):
         self._last_annotated: np.ndarray | None = None
         self._last_fps = 0.0
         self._frame_times: deque[float] = deque(maxlen=30)
+        self._last_face_stats_log_frame = -1
         self._next_source_reconnect_at = 0.0
         self._source_failure_status_sent = False
         self._paused = False
@@ -198,7 +207,10 @@ class RuntimeWorker(QObject):
         person_repository.initialize()
         person_gallery = TargetGallery()
         person_service = GalleryPersistenceService(
-            person_gallery, person_repository, enrichment_config=config.gallery_enrichment
+            person_gallery,
+            person_repository,
+            enrichment_config=config.gallery_enrichment,
+            face_config=config.face_identity,
         )
         person_service.load()
 
@@ -217,6 +229,8 @@ class RuntimeWorker(QObject):
                 self._reid_extractor = ReIDExtractor(
                     config.reid, config.model.device, backend="torch"
                 )
+                if config.face_identity.enabled:
+                    self._face_backend = OnnxFaceBackend(config.face_identity)
                 self._vehicle_reid_extractor = VehicleReIDExtractor(config.vehicle_reid)
             else:
                 from src.ascend_multiclass_tracking import AscendMultiClassTrackingPipeline
@@ -233,6 +247,15 @@ class RuntimeWorker(QObject):
                     ascend_config=config.ascend,
                     ascend_runtime=self._ascend_runtime,
                 )
+                if config.face_identity.enabled:
+                    from src.ascend_face import AscendFaceBackend
+
+                    self._face_backend = AscendFaceBackend(
+                        config.face_identity,
+                        config.ascend.face_detector_model,
+                        config.ascend.face_recognizer_model,
+                        self._ascend_runtime,
+                    )
                 self._vehicle_reid_extractor = AscendVehicleReIDExtractor(
                     config.vehicle_reid,
                     config.ascend.vehicle_reid_model,
@@ -295,6 +318,7 @@ class RuntimeWorker(QObject):
             quality_config=config.reid_quality,
             identity_enabled_filter=lambda person: bool(
                 getattr(person, "recognition_enabled", True)
+                and getattr(person, "has_body_features", True)
             ),
         )
         self._person_guard = ActiveIdentityGuard(
@@ -307,6 +331,23 @@ class RuntimeWorker(QObject):
             embedding_cache=self._person_cache,
             person_class_id=config.model.person_class_id,
         )
+        if self._face_backend is not None:
+            self._person_face_recovery = PersonFaceRecoveryCoordinator(
+                target_manager=person_manager,
+                gallery=person_gallery,
+                face_cache=self._face_cache,
+                config=config.face_identity,
+                person_class_id=config.model.person_class_id,
+            )
+            self._person_face_recognition = PersonFaceRecognitionCoordinator(
+                target_manager=person_manager,
+                gallery=person_gallery,
+                face_cache=self._face_cache,
+                face_config=config.face_identity,
+                body_extractor=self._reid_extractor,
+                body_config=config.reid,
+                person_class_id=config.model.person_class_id,
+            )
         self._vehicle_recovery = VehicleRecoveryCoordinator(
             target_manager=self._vehicle_manager,
             reid_extractor=self._vehicle_reid_extractor,
@@ -366,14 +407,39 @@ class RuntimeWorker(QObject):
         self._person_tracks = tuple(result.person_tracks)
         self._vehicle_tracks = tuple(result.vehicle_tracks)
 
+        face_track_ids = self._face_priority_track_ids()
+        if self._face_backend is not None and face_track_ids:
+            self._face_cache.update_one(
+                frame,
+                self._person_tracks,
+                self._frame_index,
+                self._face_backend,
+                self.config.face_identity,
+                priority_track_ids=face_track_ids,
+            )
+
         guard_result = self._person_guard.process_frame(
             frame, self._person_tracks, self._frame_index
         )
+        self._person_manager.update_visibility(
+            self._person_tracks,
+            lost_grace_frames=self.config.reid_recovery.lost_grace_frames,
+            frame_index=self._frame_index,
+        )
+        face_recovered_people = []
+        if self._person_face_recovery is not None:
+            face_recovered_people = self._person_face_recovery.process_frame(
+                self._person_tracks,
+                self._frame_index,
+                visibility_already_updated=True,
+            )
+        self._enrich_active_person_faces()
         recovered_people = self._person_recovery.process_frame(
             frame,
             self._person_tracks,
             self._frame_index,
             reference_update_blocked_target_ids=guard_result.blocked_reference_update_target_ids,
+            visibility_already_updated=True,
         )
         recovered_vehicles = self._vehicle_recovery.process_frame(
             frame, self._vehicle_tracks, self._frame_index
@@ -386,6 +452,9 @@ class RuntimeWorker(QObject):
 
         self._log_recovery_events(
             "person", recovered_people, self._person_gallery, self._person_manager
+        )
+        self._log_recovery_events(
+            "person", face_recovered_people, self._person_gallery, self._person_manager
         )
         self._log_recovery_events(
             "vehicle", recovered_vehicles, self._vehicle_gallery, self._vehicle_manager
@@ -415,11 +484,34 @@ class RuntimeWorker(QObject):
         self._vehicle_service.enrich_reference_updates(
             self._vehicle_recovery.drain_reference_updates()
         )
+        face_recognized_people = []
+        if self._person_face_recognition is not None:
+            face_recognized_people = self._person_face_recognition.process_frame(
+                frame,
+                self._person_tracks,
+                self._frame_index,
+            )
+            for match in face_recognized_people:
+                person = self._person_gallery.get(match.person_id)
+                if person is not None and not person.has_body_features:
+                    self._person_service.bootstrap_body_features(
+                        match.person_id, match.body_embedding
+                    )
+                self._person_service.enrich_face_reference(
+                    match.person_id, match.face_embedding
+                )
+        face_protected_track_ids = {
+            match.candidate.track_id for match in face_recognized_people
+        }
         recognized_people = self._person_recognition.process_frame(
             frame,
             self._person_tracks,
             self._frame_index,
-            protected_track_ids=self._person_recovery.last_recovered_track_ids,
+            protected_track_ids=(
+                set(self._person_recovery.last_recovered_track_ids)
+                | set(getattr(self._person_face_recovery, "last_recovered_track_ids", ()))
+                | face_protected_track_ids
+            ),
         )
         recognized = self._vehicle_recognition.process_frame(
             frame,
@@ -445,6 +537,9 @@ class RuntimeWorker(QObject):
             "person", recognized_people, self._person_gallery, self._person_manager
         )
         self._log_recognition_events(
+            "person", face_recognized_people, self._person_gallery, self._person_manager
+        )
+        self._log_recognition_events(
             "vehicle", recognized, self._vehicle_gallery, self._vehicle_manager
         )
         self._sync_active_vehicle_plates()
@@ -465,6 +560,89 @@ class RuntimeWorker(QObject):
         # live frames.
         if not self._editing:
             self.frame_ready.emit(self._runtime_frame(annotated))
+        self._maybe_log_face_stats()
+
+    def _maybe_log_face_stats(self) -> None:
+        diagnostics = getattr(self.config, "diagnostics", None)
+        if diagnostics is None or not diagnostics.enabled:
+            return
+        interval = max(1, int(diagnostics.log_interval_frames))
+        if self._frame_index <= 0 or self._frame_index % interval != 0:
+            return
+        if self._last_face_stats_log_frame == self._frame_index:
+            return
+        self._last_face_stats_log_frame = self._frame_index
+        stats = self._face_cache.stats()
+        LOGGER.info(
+            "PERSON_FACE_STATS frame=%d fps=%.3f detector_calls=%d "
+            "recognizer_calls=%d detector_ms=%.2f recognizer_ms=%.2f "
+            "total_inference_ms=%.2f cache_hits=%d cache_misses=%d",
+            self._frame_index,
+            self._last_fps,
+            stats["face_detector_calls"],
+            stats["face_recognizer_calls"],
+            stats["face_detector_ms"],
+            stats["face_recognizer_ms"],
+            stats["face_inference_ms"],
+            stats["face_cache_hits"],
+            stats["face_cache_misses"],
+        )
+
+    def _face_priority_track_ids(self) -> tuple[int, ...]:
+        """Return only Person tracks that currently need Face evidence."""
+
+        if (
+            self._face_backend is None
+            or self._person_gallery is None
+            or self._person_manager is None
+        ):
+            return ()
+        ids: list[int] = []
+        for target in self._person_manager.lost_targets():
+            person = self._person_gallery.person_for_session_target(target.target_id)
+            if person is not None and person.has_face_features:
+                ids.extend(track.track_id for track in self._person_tracks)
+        if self._person_face_recognition is not None:
+            ids.extend(
+                self._person_face_recognition.eligible_track_ids(
+                    self._person_tracks, self._frame_index
+                )
+            )
+        for target in self._person_manager.active_targets():
+            if target.current_track_id is None:
+                continue
+            person = self._person_gallery.person_for_session_target(target.target_id)
+            if person is not None and person.has_face_features:
+                ids.append(target.current_track_id)
+        return tuple(dict.fromkeys(ids))
+
+    def _enrich_active_person_faces(self) -> None:
+        if self._person_face_backend_unavailable():
+            return
+        for target in self._person_manager.active_targets():
+            if target.current_track_id is None:
+                continue
+            person = self._person_gallery.person_for_session_target(target.target_id)
+            if person is None:
+                continue
+            observation = self._face_cache.observation(
+                target.current_track_id,
+                self._frame_index,
+                self.config.face_identity.cache_max_age_frames,
+            )
+            if observation is None:
+                continue
+            self._person_service.enrich_face_reference(
+                person.person_id, observation.embedding
+            )
+
+    def _person_face_backend_unavailable(self) -> bool:
+        return (
+            self._face_backend is None
+            or self._person_manager is None
+            or self._person_gallery is None
+            or self._person_service is None
+        )
 
     def _log_recovery_events(self, domain, matches, gallery, manager) -> None:
         if gallery is None:
@@ -507,7 +685,12 @@ class RuntimeWorker(QObject):
         if gallery is None:
             return
         for match in matches:
-            track_id = int(match.candidate.track.track_id)
+            candidate = match.candidate
+            track_id = int(
+                candidate.track_id
+                if isinstance(candidate, Track)
+                else candidate.track.track_id
+            )
             target = manager.target_for_track(track_id)
             if target is None:
                 continue
@@ -790,6 +973,12 @@ class RuntimeWorker(QObject):
             recovery.forget_targets(target_ids)
             recognition.forget_tracks(old_track_ids)
             recognition.notify_gallery_changed()
+            if domain == "person":
+                if self._person_face_recovery is not None:
+                    self._person_face_recovery.forget_targets(target_ids)
+                if self._person_face_recognition is not None:
+                    self._person_face_recognition.forget_tracks(old_track_ids)
+                self._face_cache.forget(old_track_ids)
             for target in expired:
                 LOGGER.info(
                     "SESSION_TARGET_EXPIRED domain=%s target_id=%d "
@@ -1117,9 +1306,25 @@ class RuntimeWorker(QObject):
         domain, target, track, frozen = self._pending_selection
         try:
             if domain == "person":
-                identity = self._person_service.enroll_with_snapshot(target, frozen, track.bbox)
+                face_embedding = None
+                if self._face_backend is not None:
+                    try:
+                        face_crop = crop_track_from_frame(frozen, track.bbox)
+                        observation = self._face_backend.extract_best_from_person_crop(
+                            face_crop,
+                            track_id=track.track_id,
+                            frame_index=self._frozen_frame_index,
+                        )
+                        face_embedding = None if observation is None else observation.embedding
+                    except Exception:
+                        LOGGER.exception("PERSON_FACE_SELECTION_EXTRACTION_FAILED track=%d", track.track_id)
+                identity = self._person_service.enroll_with_snapshot(
+                    target, frozen, track.bbox, face_embedding=face_embedding
+                )
                 display_id = format_person_id(identity.person_id)
                 self._person_recognition.notify_gallery_changed()
+                if self._person_face_recognition is not None:
+                    self._person_face_recognition.notify_gallery_changed()
             else:
                 plate = (
                     self._vehicle_plate.target_plate(target.target_id)
@@ -1189,26 +1394,46 @@ class RuntimeWorker(QObject):
 
             height, width = image.shape[:2]
             if domain == "person":
-                if (
-                    width < self.config.reid.min_crop_width
-                    or height < self.config.reid.min_crop_height
-                ):
+                if self._person_service is None:
+                    raise RuntimeError("Person Gallery runtime is not initialized")
+                face_observations = []
+                if self._face_backend is not None:
+                    face_observations = self._face_backend.extract_faces_from_external_image(image)
+                    if len(face_observations) > 1:
+                        raise ValueError("检测到多张人脸，请使用单人图片")
+                face_embedding = (
+                    None if not face_observations else face_observations[0].embedding
+                )
+                face_dominant = bool(
+                    face_observations
+                    and (face_observations[0].bbox[3] - face_observations[0].bbox[1])
+                    / max(1.0, float(height))
+                    >= self.config.face_identity.face_dominant_height_ratio
+                )
+                body_embedding = None
+                body_valid = (
+                    width >= self.config.reid.min_crop_width
+                    and height >= self.config.reid.min_crop_height
+                )
+                if not face_dominant and body_valid:
+                    if self._reid_extractor is None:
+                        raise RuntimeError("Person ReID runtime is not initialized")
+                    body_embedding = self._reid_extractor.extract(image)
+                if body_embedding is None and face_embedding is None:
                     raise ValueError(
-                        "图片尺寸过小：人员图片至少需要 "
-                        f"{self.config.reid.min_crop_width}x"
-                        f"{self.config.reid.min_crop_height}"
+                        "图片无法生成有效身份特征：需要清晰人脸或足够大的全身图片"
                     )
-                if self._reid_extractor is None or self._person_service is None:
-                    raise RuntimeError("Person ReID runtime is not initialized")
-                embedding = self._reid_extractor.extract(image)
                 snapshot = encode_snapshot_image(image)
                 identity = self._person_service.import_external_identity(
-                    embedding,
+                    body_embedding,
                     snapshot,
+                    face_embedding=face_embedding,
                 )
                 display_id = format_person_id(identity.person_id)
                 if self._person_recognition is not None:
                     self._person_recognition.notify_gallery_changed()
+                if self._person_face_recognition is not None:
+                    self._person_face_recognition.notify_gallery_changed()
             else:
                 min_width = self.config.vehicle_reid_quality.min_crop_width
                 min_height = self.config.vehicle_reid_quality.min_crop_height
@@ -1346,6 +1571,8 @@ class RuntimeWorker(QObject):
                 raise ValueError(f"unknown Gallery domain: {domain}")
             if domain == "person" and self._person_recognition is not None:
                 self._person_recognition.notify_gallery_changed()
+            if domain == "person" and self._person_face_recognition is not None:
+                self._person_face_recognition.notify_gallery_changed()
             if domain == "vehicle" and self._vehicle_recognition is not None:
                 self._vehicle_recognition.notify_gallery_changed()
             self._publish_gallery_rows()
@@ -1367,6 +1594,8 @@ class RuntimeWorker(QObject):
         self._person_gallery.detach_all_session_targets(person_ids)
         self._person_manager.clear()
         self._person_recognition.notify_gallery_changed()
+        if self._person_face_recognition is not None:
+            self._person_face_recognition.notify_gallery_changed()
         vehicle_ids = tuple(self._vehicle_manager.targets)
         self._vehicle_service.detach_all_session_targets(vehicle_ids)
         self._vehicle_manager.clear()

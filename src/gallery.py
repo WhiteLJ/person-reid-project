@@ -32,10 +32,20 @@ class GalleryPerson:
     label: str
     reference_embeddings: list[np.ndarray] = field(default_factory=list)
     centroid: np.ndarray = field(default_factory=_empty_embedding)
+    face_reference_embeddings: list[np.ndarray] = field(default_factory=list)
+    face_centroid: np.ndarray = field(default_factory=_empty_embedding)
     # Gallery Recognition eligibility is opt-in.  This flag does not control
     # SessionTarget tracking, Recovery, or Recovery alerts.
     recognition_enabled: bool = False
     created_at: str | None = None
+
+    @property
+    def has_body_features(self) -> bool:
+        return bool(self.reference_embeddings) and self.centroid.size > 0
+
+    @property
+    def has_face_features(self) -> bool:
+        return bool(self.face_reference_embeddings) and self.face_centroid.size > 0
 
 
 class TargetGallery:
@@ -87,7 +97,11 @@ class TargetGallery:
         self._session_target_to_person.clear()
         self._next_person_id = restored_next_id
 
-    def enroll(self, session_target: SessionTarget) -> GalleryPerson:
+    def enroll(
+        self,
+        session_target: SessionTarget,
+        face_reference_embeddings: Iterable[np.ndarray] = (),
+    ) -> GalleryPerson:
         """Snapshot a valid SessionTarget into the Gallery, idempotently."""
 
         existing_person_id = self._session_target_to_person.get(
@@ -105,11 +119,14 @@ class TargetGallery:
         centroid = _copy_centroid(session_target, references)
         person_id = self._next_person_id
         self._next_person_id += 1
+        face_references = _copy_face_references(face_reference_embeddings)
         person = GalleryPerson(
             person_id=person_id,
             label=f"Target {format_person_id(person_id)}",
             reference_embeddings=references,
             centroid=centroid,
+            face_reference_embeddings=face_references,
+            face_centroid=_face_centroid(face_references),
             recognition_enabled=False,
             created_at=current_local_timestamp(),
         )
@@ -117,7 +134,12 @@ class TargetGallery:
         self._session_target_to_person[session_target.target_id] = person_id
         return person
 
-    def create_external_identity(self, embedding: np.ndarray) -> GalleryPerson:
+    def create_external_identity(
+        self,
+        embedding: np.ndarray | None = None,
+        *,
+        face_embedding: np.ndarray | None = None,
+    ) -> GalleryPerson:
         """Create a persistent identity from one already-extracted embedding.
 
         External imports deliberately do not create or attach a SessionTarget.
@@ -125,17 +147,28 @@ class TargetGallery:
         repository write fails.
         """
 
-        normalized = normalize_embedding(embedding)
-        if normalized.ndim != 1:
-            raise ValueError("external person embedding must have shape (D,)")
+        normalized = _normalize_optional_embedding(embedding, "external person embedding")
+        face = _normalize_optional_embedding(face_embedding, "external face embedding")
+        if normalized is None and face is None:
+            raise ValueError("external identity needs Body or Face embedding")
         person_id = self._next_person_id
         self._next_person_id += 1
         person = _copy_gallery_person(
             GalleryPerson(
                 person_id=person_id,
                 label=f"Target {format_person_id(person_id)}",
-                reference_embeddings=[normalized.astype(np.float32, copy=True)],
-                centroid=normalized.astype(np.float32, copy=True),
+                reference_embeddings=[] if normalized is None else [normalized.copy()],
+                centroid=(
+                    np.empty((0,), dtype=np.float32)
+                    if normalized is None
+                    else normalized.copy()
+                ),
+                face_reference_embeddings=[] if face is None else [face.copy()],
+                face_centroid=(
+                    np.empty((0,), dtype=np.float32)
+                    if face is None
+                    else face.copy()
+                ),
                 recognition_enabled=False,
                 created_at=current_local_timestamp(),
             )
@@ -166,6 +199,10 @@ class TargetGallery:
                     for reference in reference_embeddings
                 ],
                 centroid=np.asarray(centroid).copy(),
+                face_reference_embeddings=[
+                    reference.copy() for reference in current.face_reference_embeddings
+                ],
+                face_centroid=current.face_centroid.copy(),
                 recognition_enabled=current.recognition_enabled,
                 created_at=current.created_at,
             )
@@ -214,12 +251,72 @@ class TargetGallery:
                 label=current.label,
                 reference_embeddings=[reference.copy() for reference in current.reference_embeddings],
                 centroid=current.centroid.copy(),
+                face_reference_embeddings=[
+                    reference.copy() for reference in current.face_reference_embeddings
+                ],
+                face_centroid=current.face_centroid.copy(),
                 recognition_enabled=bool(enabled),
                 created_at=current.created_at,
             )
         )
         self._people[person_id] = updated
         return updated
+
+    def face_feature_snapshot(
+        self,
+        person_id: int,
+        face_reference_embeddings: Iterable[np.ndarray],
+    ) -> GalleryPerson:
+        current = self._people.get(person_id)
+        if current is None:
+            raise KeyError(f"unknown Gallery person: {person_id}")
+        references = _copy_face_references(face_reference_embeddings)
+        if not references:
+            raise ValueError("face reference bank must not be empty")
+        return _copy_gallery_person(
+            GalleryPerson(
+                person_id=current.person_id,
+                label=current.label,
+                reference_embeddings=[reference.copy() for reference in current.reference_embeddings],
+                centroid=current.centroid.copy(),
+                face_reference_embeddings=references,
+                face_centroid=_face_centroid(references),
+                recognition_enabled=current.recognition_enabled,
+                created_at=current.created_at,
+            )
+        )
+
+    def apply_face_feature_snapshot(self, snapshot: GalleryPerson) -> GalleryPerson:
+        current = self._people.get(snapshot.person_id)
+        if current is None:
+            raise KeyError(f"unknown Gallery person: {snapshot.person_id}")
+        return self.apply_feature_snapshot(snapshot)
+
+    def bootstrap_body_features(
+        self, person_id: int, body_embedding: np.ndarray
+    ) -> GalleryPerson:
+        current = self._people.get(person_id)
+        if current is None:
+            raise KeyError(f"unknown Gallery person: {person_id}")
+        if current.has_body_features:
+            return current
+        body = normalize_embedding(body_embedding).astype(np.float32, copy=True)
+        if body.ndim != 1:
+            raise ValueError("body embedding must have shape (D,)")
+        return self.apply_feature_snapshot(
+            GalleryPerson(
+                person_id=current.person_id,
+                label=current.label,
+                reference_embeddings=[body.copy()],
+                centroid=body.copy(),
+                face_reference_embeddings=[
+                    reference.copy() for reference in current.face_reference_embeddings
+                ],
+                face_centroid=current.face_centroid.copy(),
+                recognition_enabled=current.recognition_enabled,
+                created_at=current.created_at,
+            )
+        )
 
     def restore_person(self, person: GalleryPerson) -> GalleryPerson:
         """Replace one person from persistence without changing session mappings."""
@@ -370,51 +467,102 @@ def _copy_gallery_person(person: GalleryPerson) -> GalleryPerson:
 
     if not isinstance(person.label, str) or not person.label.strip():
         raise ValueError(f"GalleryPerson {person.person_id} has an invalid label")
-    if not person.reference_embeddings:
-        raise ValueError(
-            f"GalleryPerson {person.person_id} has no reference embeddings"
-        )
+    references = _copy_face_or_body_references(
+        person.reference_embeddings,
+        f"GalleryPerson {person.person_id} body",
+    )
+    face_references = _copy_face_or_body_references(
+        person.face_reference_embeddings,
+        f"GalleryPerson {person.person_id} face",
+    )
+    if not references and not face_references:
+        raise ValueError(f"GalleryPerson {person.person_id} has no identity features")
 
-    references: list[np.ndarray] = []
-    expected_shape: tuple[int, ...] | None = None
-    for index, reference in enumerate(person.reference_embeddings):
+    if references:
         try:
-            normalized = normalize_embedding(reference)
+            centroid = normalize_embedding(person.centroid)
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                f"GalleryPerson {person.person_id} has invalid reference "
-                f"embedding at index {index}"
+                f"GalleryPerson {person.person_id} has an invalid centroid"
             ) from exc
-        if normalized.ndim != 1:
+        if centroid.ndim != 1 or centroid.shape != references[0].shape:
             raise ValueError(
-                f"GalleryPerson {person.person_id} references must have shape (D,)"
+                f"GalleryPerson {person.person_id} centroid dimension does not match references"
             )
-        if expected_shape is None:
-            expected_shape = normalized.shape
-        elif normalized.shape != expected_shape:
-            raise ValueError(
-                f"GalleryPerson {person.person_id} reference dimensions do not match"
-            )
-        references.append(normalized.astype(np.float32, copy=True))
+        centroid = centroid.astype(np.float32, copy=True)
+    else:
+        centroid = np.empty((0,), dtype=np.float32)
 
-    try:
-        centroid = normalize_embedding(person.centroid)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"GalleryPerson {person.person_id} has an invalid centroid"
-        ) from exc
-    if centroid.ndim != 1 or centroid.shape != references[0].shape:
-        raise ValueError(
-            f"GalleryPerson {person.person_id} centroid dimension does not match references"
-        )
+    if face_references:
+        try:
+            face_centroid = normalize_embedding(person.face_centroid)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"GalleryPerson {person.person_id} has an invalid face centroid"
+            ) from exc
+        if face_centroid.ndim != 1 or face_centroid.shape != face_references[0].shape:
+            raise ValueError(
+                f"GalleryPerson {person.person_id} face centroid dimension does not match references"
+            )
+        face_centroid = face_centroid.astype(np.float32, copy=True)
+    else:
+        face_centroid = np.empty((0,), dtype=np.float32)
 
     return GalleryPerson(
         person_id=person.person_id,
         label=person.label,
         reference_embeddings=references,
-        centroid=centroid.astype(np.float32, copy=True),
+        centroid=centroid,
+        face_reference_embeddings=face_references,
+        face_centroid=face_centroid,
         recognition_enabled=bool(person.recognition_enabled),
         created_at=person.created_at,
+    )
+
+
+def _normalize_optional_embedding(
+    embedding: np.ndarray | None,
+    context: str,
+) -> np.ndarray | None:
+    if embedding is None:
+        return None
+    normalized = normalize_embedding(embedding)
+    if normalized.ndim != 1:
+        raise ValueError(f"{context} must have shape (D,)")
+    return normalized.astype(np.float32, copy=True)
+
+
+def _copy_face_or_body_references(
+    references: Iterable[np.ndarray],
+    context: str,
+) -> list[np.ndarray]:
+    copied: list[np.ndarray] = []
+    expected_shape: tuple[int, ...] | None = None
+    for index, reference in enumerate(references):
+        try:
+            normalized = normalize_embedding(reference)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{context} reference {index} is invalid") from exc
+        if normalized.ndim != 1:
+            raise ValueError(f"{context} references must have shape (D,)")
+        if expected_shape is None:
+            expected_shape = normalized.shape
+        elif normalized.shape != expected_shape:
+            raise ValueError(f"{context} reference dimensions do not match")
+        copied.append(normalized.astype(np.float32, copy=True))
+    return copied
+
+
+def _copy_face_references(references: Iterable[np.ndarray]) -> list[np.ndarray]:
+    return _copy_face_or_body_references(references, "face")
+
+
+def _face_centroid(references: Iterable[np.ndarray]) -> np.ndarray:
+    values = list(references)
+    if not values:
+        return np.empty((0,), dtype=np.float32)
+    return normalize_embedding(np.mean(np.stack(values, axis=0), axis=0)).astype(
+        np.float32, copy=True
     )
 
 

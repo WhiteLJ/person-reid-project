@@ -1,3 +1,5 @@
 # Optional desktop UI dependency. Core/Atlas requirements.txt intentionally
 # remains unchanged. PyQt6 is used by the formal MVP-10 frontend.
 PyQt6>=6.11,<7
+# Person Face identity uses the project-owned SCRFD/ArcFace ONNX backend on PC.
+onnxruntime>=1.17,<2

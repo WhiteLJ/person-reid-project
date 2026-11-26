@@ -44,6 +44,7 @@ class GalleryRepository:
                     centroid BLOB NOT NULL,
                     centroid_dim INTEGER NOT NULL,
                     centroid_dtype TEXT NOT NULL,
+                    body_present INTEGER NOT NULL DEFAULT 1,
                     recognition_enabled INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NULL,
                     CHECK (centroid_dim = 512),
@@ -51,6 +52,21 @@ class GalleryRepository:
                 );
 
                 CREATE TABLE IF NOT EXISTS gallery_embedding (
+                    person_id INTEGER NOT NULL,
+                    embedding_index INTEGER NOT NULL,
+                    embedding BLOB NOT NULL,
+                    embedding_dim INTEGER NOT NULL,
+                    embedding_dtype TEXT NOT NULL,
+                    PRIMARY KEY (person_id, embedding_index),
+                    FOREIGN KEY (person_id)
+                        REFERENCES gallery_person(person_id)
+                        ON DELETE CASCADE,
+                    CHECK (embedding_index >= 0),
+                    CHECK (embedding_dim = 512),
+                    CHECK (embedding_dtype = 'float32')
+                );
+
+                CREATE TABLE IF NOT EXISTS gallery_face_embedding (
                     person_id INTEGER NOT NULL,
                     embedding_index INTEGER NOT NULL,
                     embedding BLOB NOT NULL,
@@ -90,6 +106,11 @@ class GalleryRepository:
                     "ALTER TABLE gallery_person ADD COLUMN "
                     "recognition_enabled INTEGER NOT NULL DEFAULT 0"
                 )
+            if "body_present" not in columns:
+                connection.execute(
+                    "ALTER TABLE gallery_person ADD COLUMN "
+                    "body_present INTEGER NOT NULL DEFAULT 1"
+                )
             if "created_at" not in columns:
                 connection.execute(
                     "ALTER TABLE gallery_person ADD COLUMN created_at TEXT NULL"
@@ -112,7 +133,7 @@ class GalleryRepository:
             person_rows = connection.execute(
                 """
                 SELECT person_id, label, centroid, centroid_dim, centroid_dtype,
-                       recognition_enabled, created_at
+                       body_present, recognition_enabled, created_at
                 FROM gallery_person
                 ORDER BY person_id
                 """
@@ -125,6 +146,14 @@ class GalleryRepository:
                 ORDER BY person_id, embedding_index
                 """
             ).fetchall()
+            face_rows = connection.execute(
+                """
+                SELECT person_id, embedding_index, embedding,
+                       embedding_dim, embedding_dtype
+                FROM gallery_face_embedding
+                ORDER BY person_id, embedding_index
+                """
+            ).fetchall()
         except sqlite3.Error as exc:
             raise RepositoryError(
                 f"failed to load Gallery from SQLite database: {self.path}"
@@ -133,6 +162,9 @@ class GalleryRepository:
             connection.close()
 
         references_by_person: dict[int, list[np.ndarray]] = {
+            int(row[0]): [] for row in person_rows
+        }
+        face_references_by_person: dict[int, list[np.ndarray]] = {
             int(row[0]): [] for row in person_rows
         }
         for row in embedding_rows:
@@ -157,22 +189,51 @@ class GalleryRepository:
                 )
             )
 
+        for row in face_rows:
+            person_id = int(row[0])
+            if person_id not in face_references_by_person:
+                raise RepositoryError(
+                    f"database contains a face embedding for unknown person_id={person_id}"
+                )
+            embedding_index = int(row[1])
+            if embedding_index != len(face_references_by_person[person_id]):
+                raise RepositoryError(
+                    f"person_id={person_id} has non-contiguous face embedding indexes"
+                )
+            face_references_by_person[person_id].append(
+                self._decode_embedding(
+                    row[2], row[3], row[4],
+                    context=(
+                        f"person_id={person_id} face_embedding_index={embedding_index}"
+                    ),
+                )
+            )
+
         people: list[GalleryPerson] = []
         for row in person_rows:
             person_id = int(row[0])
             label = row[1]
             if not isinstance(label, str) or not label.strip():
                 raise RepositoryError(f"person_id={person_id} has an invalid label")
-            references = references_by_person[person_id]
-            if not references:
-                raise RepositoryError(
-                    f"person_id={person_id} has no reference embeddings"
+            body_present = bool(row[5])
+            references = references_by_person[person_id] if body_present else []
+            face_references = face_references_by_person[person_id]
+            if body_present and not references:
+                raise RepositoryError(f"person_id={person_id} has no reference embeddings")
+            if not body_present and not face_references:
+                raise RepositoryError(f"person_id={person_id} has no identity embeddings")
+            centroid = (
+                self._decode_embedding(
+                    row[2], row[3], row[4],
+                    context=f"person_id={person_id} centroid",
                 )
-            centroid = self._decode_embedding(
-                row[2],
-                row[3],
-                row[4],
-                context=f"person_id={person_id} centroid",
+                if body_present
+                else np.empty((0,), dtype=np.float32)
+            )
+            face_centroid = (
+                self._normalized_centroid(face_references)
+                if face_references
+                else np.empty((0,), dtype=np.float32)
             )
             people.append(
                 GalleryPerson(
@@ -180,8 +241,10 @@ class GalleryRepository:
                     label=label,
                     reference_embeddings=[reference.copy() for reference in references],
                     centroid=centroid.copy(),
-                    recognition_enabled=bool(row[5]),
-                    created_at=row[6],
+                    face_reference_embeddings=[reference.copy() for reference in face_references],
+                    face_centroid=face_centroid,
+                    recognition_enabled=bool(row[6]),
+                    created_at=row[7],
                 )
             )
         return tuple(people)
@@ -198,9 +261,14 @@ class GalleryRepository:
 
         person_id = self._validate_person_id(person.person_id)
         label = self._validate_label(person.label, person_id)
-        centroid_blob = self._encode_embedding(
-            person.centroid,
-            context=f"person_id={person_id} centroid",
+        body_present = person.has_body_features
+        centroid_blob = (
+            self._encode_embedding(
+                person.centroid,
+                context=f"person_id={person_id} centroid",
+            )
+            if body_present
+            else self._encode_zero_placeholder()
         )
         reference_blobs = [
             self._encode_embedding(
@@ -210,9 +278,15 @@ class GalleryRepository:
             for index, reference in enumerate(person.reference_embeddings)
         ]
         if not reference_blobs:
-            raise RepositoryError(
-                f"person_id={person_id} must contain at least one embedding"
+            if not person.face_reference_embeddings:
+                raise RepositoryError(f"person_id={person_id} must contain Body or Face embeddings")
+        face_reference_blobs = [
+            self._encode_embedding(
+                reference,
+                context=f"person_id={person_id} face_embedding_index={index}",
             )
+            for index, reference in enumerate(person.face_reference_embeddings)
+        ]
 
         self.initialize()
         try:
@@ -226,8 +300,8 @@ class GalleryRepository:
                     """
                     INSERT INTO gallery_person(
                         person_id, label, centroid, centroid_dim, centroid_dtype,
-                        recognition_enabled, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        body_present, recognition_enabled, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         person_id,
@@ -235,6 +309,7 @@ class GalleryRepository:
                         centroid_blob,
                         EMBEDDING_DIMENSION,
                         EMBEDDING_DTYPE,
+                        1 if body_present else 0,
                         1 if person.recognition_enabled else 0,
                         person.created_at,
                     ),
@@ -255,6 +330,24 @@ class GalleryRepository:
                             EMBEDDING_DTYPE,
                         )
                         for index, blob in enumerate(reference_blobs)
+                    ],
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO gallery_face_embedding(
+                        person_id, embedding_index, embedding,
+                        embedding_dim, embedding_dtype
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            person_id,
+                            index,
+                            blob,
+                            EMBEDDING_DIMENSION,
+                            EMBEDDING_DTYPE,
+                        )
+                        for index, blob in enumerate(face_reference_blobs)
                     ],
                 )
                 connection.execute(
@@ -319,7 +412,7 @@ class GalleryRepository:
                 connection.execute(
                     """
                     UPDATE gallery_person
-                    SET centroid = ?, centroid_dim = ?, centroid_dtype = ?
+                    SET centroid = ?, centroid_dim = ?, centroid_dtype = ?, body_present = 1
                     WHERE person_id = ?
                     """,
                     (
@@ -360,6 +453,95 @@ class GalleryRepository:
         except sqlite3.Error as exc:
             raise RepositoryError(
                 f"failed to update person_id={person_id} in {self.path}"
+            ) from exc
+
+    def update_person_face_features(
+        self,
+        person_id: int,
+        face_reference_embeddings: Sequence[np.ndarray],
+    ) -> None:
+        """Atomically replace only the bounded Face reference bank."""
+
+        person_id = self._validate_person_id(person_id)
+        face_blobs = [
+            self._encode_embedding(
+                embedding,
+                context=f"person_id={person_id} face_embedding_index={index}",
+            )
+            for index, embedding in enumerate(face_reference_embeddings)
+        ]
+        if not face_blobs:
+            raise RepositoryError("Face reference bank must not be empty")
+        self.initialize()
+        try:
+            with self._transaction() as connection:
+                exists = connection.execute(
+                    "SELECT 1 FROM gallery_person WHERE person_id = ?",
+                    (person_id,),
+                ).fetchone()
+                if exists is None:
+                    raise RepositoryError(f"cannot update unknown person_id={person_id}")
+                connection.execute(
+                    "DELETE FROM gallery_face_embedding WHERE person_id = ?",
+                    (person_id,),
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO gallery_face_embedding(
+                        person_id, embedding_index, embedding,
+                        embedding_dim, embedding_dtype
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (person_id, index, blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE)
+                        for index, blob in enumerate(face_blobs)
+                    ],
+                )
+        except RepositoryError:
+            raise
+        except sqlite3.Error as exc:
+            raise RepositoryError(
+                f"failed to update Face features for person_id={person_id}"
+            ) from exc
+
+    def bootstrap_person_body_features(
+        self, person_id: int, body_embedding: np.ndarray
+    ) -> None:
+        """Add the first Body feature to a Face-only identity without overwrite."""
+
+        person_id = self._validate_person_id(person_id)
+        body_blob = self._encode_embedding(
+            body_embedding,
+            context=f"person_id={person_id} bootstrap centroid",
+        )
+        self.initialize()
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
+                    "SELECT body_present FROM gallery_person WHERE person_id = ?",
+                    (person_id,),
+                ).fetchone()
+                if row is None:
+                    raise RepositoryError(f"cannot update unknown person_id={person_id}")
+                if bool(row[0]):
+                    return
+                connection.execute(
+                    "UPDATE gallery_person SET centroid = ?, centroid_dim = ?, centroid_dtype = ?, body_present = 1 WHERE person_id = ?",
+                    (body_blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE, person_id),
+                )
+                connection.execute(
+                    "DELETE FROM gallery_embedding WHERE person_id = ?",
+                    (person_id,),
+                )
+                connection.execute(
+                    "INSERT INTO gallery_embedding(person_id, embedding_index, embedding, embedding_dim, embedding_dtype) VALUES (?, 0, ?, ?, ?)",
+                    (person_id, body_blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE),
+                )
+        except RepositoryError:
+            raise
+        except sqlite3.Error as exc:
+            raise RepositoryError(
+                f"failed to bootstrap Body features for person_id={person_id}"
             ) from exc
 
     def update_recognition_enabled(self, person_id: int, enabled: bool) -> None:
@@ -436,13 +618,25 @@ class GalleryRepository:
 
         person_id = self._validate_person_id(person.person_id)
         label = self._validate_label(person.label, person_id)
-        centroid_blob = self._encode_embedding(person.centroid, context=f"person_id={person_id} centroid")
+        body_present = person.has_body_features
+        centroid_blob = (
+            self._encode_embedding(person.centroid, context=f"person_id={person_id} centroid")
+            if body_present
+            else self._encode_zero_placeholder()
+        )
         reference_blobs = [
             self._encode_embedding(reference, context=f"person_id={person_id} embedding_index={index}")
             for index, reference in enumerate(person.reference_embeddings)
         ]
-        if not reference_blobs:
-            raise RepositoryError(f"person_id={person_id} must contain at least one embedding")
+        if not reference_blobs and not person.face_reference_embeddings:
+            raise RepositoryError(f"person_id={person_id} must contain Body or Face embeddings")
+        face_reference_blobs = [
+            self._encode_embedding(
+                reference,
+                context=f"person_id={person_id} face_embedding_index={index}",
+            )
+            for index, reference in enumerate(person.face_reference_embeddings)
+        ]
         if not isinstance(image_jpeg, (bytes, bytearray, memoryview)) or not image_jpeg:
             raise RepositoryError("person snapshot must be non-empty JPEG bytes")
         self.initialize()
@@ -452,12 +646,16 @@ class GalleryRepository:
                 if person_id < next_person_id:
                     raise RepositoryError(f"person_id={person_id} would reuse an allocated historical ID")
                 connection.execute(
-                    "INSERT INTO gallery_person(person_id, label, centroid, centroid_dim, centroid_dtype, recognition_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (person_id, label, centroid_blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE, 1 if person.recognition_enabled else 0, person.created_at),
+                    "INSERT INTO gallery_person(person_id, label, centroid, centroid_dim, centroid_dtype, body_present, recognition_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (person_id, label, centroid_blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE, 1 if body_present else 0, 1 if person.recognition_enabled else 0, person.created_at),
                 )
                 connection.executemany(
                     "INSERT INTO gallery_embedding(person_id, embedding_index, embedding, embedding_dim, embedding_dtype) VALUES (?, ?, ?, ?, ?)",
                     [(person_id, index, blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE) for index, blob in enumerate(reference_blobs)],
+                )
+                connection.executemany(
+                    "INSERT INTO gallery_face_embedding(person_id, embedding_index, embedding, embedding_dim, embedding_dtype) VALUES (?, ?, ?, ?, ?)",
+                    [(person_id, index, blob, EMBEDDING_DIMENSION, EMBEDDING_DTYPE) for index, blob in enumerate(face_reference_blobs)],
                 )
                 connection.execute(
                     "INSERT INTO gallery_person_snapshot(person_id, image_jpeg) VALUES (?, ?)",
@@ -605,6 +803,23 @@ class GalleryRepository:
         if not np.isclose(norm, 1.0, atol=1e-3):
             raise RepositoryError(f"{context} must be L2 normalized")
         return np.asarray(array, dtype="<f4", order="C").tobytes()
+
+    @staticmethod
+    def _encode_zero_placeholder() -> bytes:
+        """Encode the legacy-schema placeholder for a Face-only identity."""
+
+        return np.zeros((EMBEDDING_DIMENSION,), dtype="<f4").tobytes()
+
+    @staticmethod
+    def _normalized_centroid(references: Sequence[np.ndarray]) -> np.ndarray:
+        if not references:
+            return np.empty((0,), dtype=np.float32)
+        values = np.stack(references, axis=0).astype(np.float32, copy=False)
+        centroid = np.mean(values, axis=0)
+        norm = float(np.linalg.norm(centroid))
+        if not np.isfinite(norm) or norm <= np.finfo(np.float32).eps:
+            raise RepositoryError("Face references produce an invalid centroid")
+        return np.asarray(centroid / norm, dtype=np.float32)
 
     @classmethod
     def _decode_embedding(

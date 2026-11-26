@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from logging import getLogger
 
+import numpy as np
+
 from .database import GalleryRepository, RepositoryError
-from .config import GalleryEnrichmentConfig
+from .config import FaceIdentityConfig, GalleryEnrichmentConfig
 from .gallery import GalleryPerson, TargetGallery
 from .gallery_reference_bank import (
     normalized_centroid,
@@ -15,6 +17,7 @@ from .gallery_reference_bank import (
 from .models import SessionTarget, TargetState
 from .target_recovery import ReferenceUpdateEvent
 from .gallery_snapshot import encode_track_snapshot
+from .reid import cosine_similarity
 
 
 LOGGER = getLogger(__name__)
@@ -33,10 +36,12 @@ class GalleryPersistenceService:
         gallery: TargetGallery,
         repository: GalleryRepository,
         enrichment_config: GalleryEnrichmentConfig | None = None,
+        face_config: FaceIdentityConfig | None = None,
     ) -> None:
         self.gallery = gallery
         self.repository = repository
         self.enrichment_config = enrichment_config or GalleryEnrichmentConfig()
+        self.face_config = face_config or FaceIdentityConfig()
         self._explicitly_enrolled_target_ids: set[int] = set()
         self._post_recovery_blocked: set[int] = set()
         self._stable_active_frames: dict[int, int] = {}
@@ -78,6 +83,7 @@ class GalleryPersistenceService:
         session_target: SessionTarget,
         source_frame,
         track_bbox,
+        face_embedding=None,
     ) -> GalleryPerson:
         """Enroll a target and persist a clean source-frame crop."""
 
@@ -90,7 +96,10 @@ class GalleryPersistenceService:
                     encode_track_snapshot(source_frame, track_bbox),
                 )
             return existing
-        person = self.gallery.enroll(session_target)
+        person = self.gallery.enroll(
+            session_target,
+            () if face_embedding is None else (face_embedding,),
+        )
         snapshot = encode_track_snapshot(source_frame, track_bbox)
         try:
             saver = getattr(self.repository, "save_person_with_snapshot", None)
@@ -107,12 +116,17 @@ class GalleryPersistenceService:
 
     def import_external_identity(
         self,
-        embedding,
-        snapshot_jpeg: bytes,
+        embedding=None,
+        snapshot_jpeg: bytes = b"",
+        *,
+        face_embedding=None,
     ) -> GalleryPerson:
         """Persist one external crop without creating SessionTarget state."""
 
-        person = self.gallery.create_external_identity(embedding)
+        person = self.gallery.create_external_identity(
+            embedding,
+            face_embedding=face_embedding,
+        )
         try:
             saver = getattr(self.repository, "save_person_with_snapshot", None)
             if saver is not None:
@@ -126,6 +140,79 @@ class GalleryPersistenceService:
             self.gallery.remove(person.person_id)
             raise
         return person
+
+    def enrich_face_reference(
+        self,
+        person_id: int,
+        face_embedding,
+    ) -> bool:
+        """Persist one accepted Face reference without changing Body data."""
+
+        person = self.gallery.get(person_id)
+        if person is None:
+            return False
+        target_id = self.gallery.session_target_for_person_id(person_id)
+        if target_id is None or target_id not in self._explicitly_enrolled_target_ids:
+            LOGGER.debug(
+                "GALLERY_FACE_ENRICHMENT_SKIPPED person=%d reason=not_explicitly_enrolled",
+                person_id,
+            )
+            return False
+        candidate = np.asarray(face_embedding, dtype=np.float32)
+        if candidate.ndim != 1:
+            return False
+        if person.has_face_features and cosine_similarity(person.face_centroid, candidate) < self.face_config.match_threshold:
+            LOGGER.debug(
+                "GALLERY_FACE_ENRICHMENT_SKIPPED person=%d reason=centroid_gate",
+                person_id,
+            )
+            return False
+        references, changed = update_persistent_reference_bank(
+            person.face_reference_embeddings,
+            candidate,
+            max_reference_embeddings=self.face_config.max_reference_embeddings,
+            duplicate_similarity_threshold=self.face_config.duplicate_similarity_threshold,
+        )
+        if not changed:
+            return False
+        snapshot = self.gallery.face_feature_snapshot(person_id, references)
+        try:
+            self.repository.update_person_face_features(
+                person_id, snapshot.face_reference_embeddings
+            )
+        except Exception:
+            LOGGER.exception(
+                "GALLERY_FACE_ENRICHMENT_FAILED person=%d target=%d",
+                person_id,
+                target_id,
+            )
+            return False
+        try:
+            self.gallery.apply_face_feature_snapshot(snapshot)
+        except Exception:
+            LOGGER.exception("GALLERY_FACE_ENRICHMENT_MEMORY_APPLY_FAILED person=%d", person_id)
+            persisted = self.repository.load_person(person_id)
+            if persisted is not None:
+                self.gallery.restore_person(persisted)
+            return False
+        return True
+
+    def bootstrap_body_features(self, person_id: int, body_embedding) -> bool:
+        """Add a first live Body feature to a Face-only Gallery identity."""
+
+        person = self.gallery.get(person_id)
+        if person is None or person.has_body_features:
+            return False
+        self.repository.bootstrap_person_body_features(person_id, body_embedding)
+        try:
+            self.gallery.bootstrap_body_features(person_id, body_embedding)
+        except Exception:
+            LOGGER.exception("GALLERY_BODY_BOOTSTRAP_MEMORY_APPLY_FAILED person=%d", person_id)
+            persisted = self.repository.load_person(person_id)
+            if persisted is not None:
+                self.gallery.restore_person(persisted)
+            return False
+        return True
 
     def set_recognition_enabled(
         self, person_id: int, enabled: bool

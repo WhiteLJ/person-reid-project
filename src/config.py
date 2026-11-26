@@ -44,6 +44,8 @@ class AscendConfig:
     # Prepared for a later Atlas Vehicle runtime stage; not loaded by PC7.
     vehicle_reid_model: Path = Path("weights/atlas/vehicle_sbs_r50_ibn.om")
     vehicle_reid_dynamic_batches: tuple[int, ...] = (1, 2, 4, 8)
+    face_detector_model: Path = Path("weights/atlas/face_det_2.5g.om")
+    face_recognizer_model: Path = Path("weights/atlas/face_w600k_r50.om")
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,33 @@ class ReIDConfig:
     image_width: int
     min_crop_width: int
     min_crop_height: int
+
+
+@dataclass(frozen=True)
+class FaceIdentityConfig:
+    """Person Face identity settings shared by PC and Atlas backends."""
+
+    enabled: bool = True
+    detector_onnx: Path = Path("weights/face/det_2.5g.onnx")
+    recognizer_onnx: Path = Path("weights/face/w600k_r50.onnx")
+    detector_input_size: int = 320
+    detection_threshold: float = 0.60
+    nms_threshold: float = 0.40
+    min_face_width: int = 32
+    min_face_height: int = 32
+    min_sharpness: float = 40.0
+    person_roi_top_ratio: float = 0.60
+    match_threshold: float = 0.45
+    match_margin: float = 0.05
+    recovery_confirmation_hits: int = 1
+    recognition_confirmation_hits: int = 1
+    inference_interval_frames: int = 5
+    cache_max_age_frames: int = 15
+    negative_cache_frames: int = 10
+    max_live_tracks_per_frame: int = 1
+    max_reference_embeddings: int = 5
+    duplicate_similarity_threshold: float = 0.95
+    face_dominant_height_ratio: float = 0.35
 
 
 @dataclass(frozen=True)
@@ -324,6 +353,7 @@ class AppConfig:
     selection: SelectionConfig
     session_target: SessionTargetConfig
     reid: ReIDConfig
+    face_identity: FaceIdentityConfig
     vehicle_reid: VehicleReIDConfig
     vehicle_recovery: VehicleRecoveryConfig
     reid_recovery: ReIDRecoveryConfig
@@ -415,6 +445,7 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
     selection = _section(raw, "selection")
     session_target = _section(raw, "session_target")
     reid = _section(raw, "reid")
+    face_identity = _section(raw, "face_identity")
     vehicle_reid = _section(raw, "vehicle_reid")
     vehicle_recovery = _section(raw, "vehicle_recovery")
     reid_recovery = _section(raw, "reid_recovery")
@@ -454,6 +485,14 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
     ascend_vehicle_reid_model = resolve_project_path(
         ascend.get("vehicle_reid_model"),
         "weights/atlas/vehicle_sbs_r50_ibn.om",
+    )
+    ascend_face_detector_model = resolve_project_path(
+        ascend.get("face_detector_model"),
+        "weights/atlas/face_det_2.5g.om",
+    )
+    ascend_face_recognizer_model = resolve_project_path(
+        ascend.get("face_recognizer_model"),
+        "weights/atlas/face_w600k_r50.om",
     )
     dynamic_batch_values = ascend.get("reid_dynamic_batches", [1, 2, 4, 8])
     if not isinstance(dynamic_batch_values, (list, tuple)):
@@ -519,6 +558,62 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
         raise ValueError("reid image dimensions must be positive")
     if min_crop_width <= 0 or min_crop_height <= 0:
         raise ValueError("reid minimum crop dimensions must be positive")
+
+    def resolve_optional_project_path(value: Any, default: str) -> Path:
+        resolved = Path(value if value is not None else default)
+        return resolved if resolved.is_absolute() else project_root / resolved
+
+    face_values = {
+        "enabled": bool(face_identity.get("enabled", True)),
+        "detector_onnx": resolve_optional_project_path(
+            face_identity.get("detector_onnx"), "weights/face/det_2.5g.onnx"
+        ),
+        "recognizer_onnx": resolve_optional_project_path(
+            face_identity.get("recognizer_onnx"), "weights/face/w600k_r50.onnx"
+        ),
+        "detector_input_size": int(face_identity.get("detector_input_size", 320)),
+        "detection_threshold": float(face_identity.get("detection_threshold", 0.60)),
+        "nms_threshold": float(face_identity.get("nms_threshold", 0.40)),
+        "min_face_width": int(face_identity.get("min_face_width", 32)),
+        "min_face_height": int(face_identity.get("min_face_height", 32)),
+        "min_sharpness": float(face_identity.get("min_sharpness", 40.0)),
+        "person_roi_top_ratio": float(face_identity.get("person_roi_top_ratio", 0.60)),
+        "match_threshold": float(face_identity.get("match_threshold", 0.45)),
+        "match_margin": float(face_identity.get("match_margin", 0.05)),
+        "recovery_confirmation_hits": int(face_identity.get("recovery_confirmation_hits", 1)),
+        "recognition_confirmation_hits": int(face_identity.get("recognition_confirmation_hits", 1)),
+        "inference_interval_frames": int(face_identity.get("inference_interval_frames", 5)),
+        "cache_max_age_frames": int(face_identity.get("cache_max_age_frames", 15)),
+        "negative_cache_frames": int(face_identity.get("negative_cache_frames", 10)),
+        "max_live_tracks_per_frame": int(face_identity.get("max_live_tracks_per_frame", 1)),
+        "max_reference_embeddings": int(face_identity.get("max_reference_embeddings", 5)),
+        "duplicate_similarity_threshold": float(face_identity.get("duplicate_similarity_threshold", 0.95)),
+        "face_dominant_height_ratio": float(face_identity.get("face_dominant_height_ratio", 0.35)),
+    }
+    if face_values["detector_input_size"] < 1:
+        raise ValueError("face_identity.detector_input_size must be positive")
+    for name in ("detection_threshold", "nms_threshold", "match_threshold"):
+        value = face_values[name]
+        if not math.isfinite(value) or not 0.0 < value <= 1.0:
+            raise ValueError(f"face_identity.{name} must be in (0, 1]")
+    if face_values["match_margin"] < 0.0 or not math.isfinite(face_values["match_margin"]):
+        raise ValueError("face_identity.match_margin must be non-negative")
+    for name in ("min_face_width", "min_face_height", "inference_interval_frames",
+                 "cache_max_age_frames", "negative_cache_frames",
+                 "max_live_tracks_per_frame", "max_reference_embeddings",
+                 "recovery_confirmation_hits", "recognition_confirmation_hits"):
+        if face_values[name] < 1:
+            raise ValueError(f"face_identity.{name} must be positive")
+    if face_values["min_sharpness"] < 0.0 or not math.isfinite(face_values["min_sharpness"]):
+        raise ValueError("face_identity.min_sharpness must be non-negative")
+    for name in ("person_roi_top_ratio", "face_dominant_height_ratio"):
+        value = face_values[name]
+        if not math.isfinite(value) or not 0.0 < value <= 1.0:
+            raise ValueError(f"face_identity.{name} must be in (0, 1]")
+    if not 0.0 < face_values["duplicate_similarity_threshold"] <= 1.0:
+        raise ValueError(
+            "face_identity.duplicate_similarity_threshold must be in (0, 1]"
+        )
 
     vehicle_model_name = str(
         vehicle_reid.get("model_name", "sbs_R50-ibn")
@@ -1113,6 +1208,8 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
             reid_dynamic_batches=reid_dynamic_batches,
             vehicle_reid_model=ascend_vehicle_reid_model,
             vehicle_reid_dynamic_batches=vehicle_reid_dynamic_batches,
+            face_detector_model=ascend_face_detector_model,
+            face_recognizer_model=ascend_face_recognizer_model,
         ),
         runtime=RuntimeConfig(
             num_workers=requested_workers,
@@ -1138,6 +1235,7 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
             min_crop_width=min_crop_width,
             min_crop_height=min_crop_height,
         ),
+        face_identity=FaceIdentityConfig(**face_values),
         vehicle_reid=VehicleReIDConfig(
             enabled=bool(vehicle_reid.get("enabled", True)),
             model_name=vehicle_model_name,

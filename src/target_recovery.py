@@ -456,6 +456,7 @@ class TargetRecoveryCoordinator:
         frame_index: int,
         *,
         reference_update_blocked_target_ids: Collection[int] = (),
+        visibility_already_updated: bool = False,
     ) -> list[RecoveryMatch]:
         """Update visibility and execute Recovery as bounded frame-spread sweeps.
 
@@ -473,11 +474,12 @@ class TargetRecoveryCoordinator:
             self.embedding_cache.begin_frame(frame_index)
 
         self._expire_pending(frame_index)
-        self.target_manager.update_visibility(
-            tracks,
-            lost_grace_frames=self.recovery_config.lost_grace_frames,
-            frame_index=frame_index,
-        )
+        if not visibility_already_updated:
+            self.target_manager.update_visibility(
+                tracks,
+                lost_grace_frames=self.recovery_config.lost_grace_frames,
+                frame_index=frame_index,
+            )
 
         reference_jobs: list[tuple[str, int, Track, np.ndarray]] = []
         visible_ids = {track.track_id for track in tracks}
