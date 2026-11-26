@@ -346,6 +346,46 @@ class GalleryPersistenceServiceTests(unittest.TestCase):
             )
         )
 
+    def test_same_frame_recovery_starts_cooldown_without_prior_lost_snapshot(self) -> None:
+        service = GalleryPersistenceService(
+            self.gallery,
+            self.repository,
+            enrichment_config=GalleryEnrichmentConfig(
+                post_recovery_stable_frames=2
+            ),
+        )
+        target = _target(1)
+        person = service.enroll_with_snapshot(
+            target,
+            np.zeros((80, 80, 3), dtype=np.uint8),
+            (0, 0, 40, 70),
+            face_embedding=_embedding(),
+        )
+
+        # The service never saw LOST.  This is the same-frame final state
+        # produced by TargetManager after a successful recovery.
+        target.last_recovery_frame = 100
+        service.update_runtime_state([target], 100)
+        self.assertFalse(service.face_enrichment_allowed(target.target_id))
+        self.assertFalse(
+            service.enrich_reference_update(
+                _event(target, [_embedding(), _second_embedding()])
+            )
+        )
+        face_candidate = _embedding()
+        face_candidate[1] = 0.5
+        self.assertFalse(
+            service.enrich_face_reference(person.person_id, face_candidate)
+        )
+
+        service.update_runtime_state([target], 101)
+        self.assertFalse(service.face_enrichment_allowed(target.target_id))
+        service.update_runtime_state([target], 102)
+        self.assertTrue(service.face_enrichment_allowed(target.target_id))
+        self.assertTrue(
+            service.enrich_face_reference(person.person_id, face_candidate)
+        )
+
     def test_missing_active_grace_frame_does_not_count_as_stable(self) -> None:
         service = GalleryPersistenceService(
             self.gallery,

@@ -442,7 +442,6 @@ class RuntimeWorker(QObject):
                 self._frame_index,
                 visibility_already_updated=True,
             )
-        self._enrich_active_person_faces()
         recovered_people = self._person_recovery.process_frame(
             frame,
             self._person_tracks,
@@ -484,6 +483,10 @@ class RuntimeWorker(QObject):
         self._person_service.update_runtime_state(
             self._person_manager.targets.values(), self._frame_index
         )
+        # Both Face and Body persistent enrichment must see the post-Recovery
+        # state for this frame.  In particular, a same-frame recovery must
+        # start its cooldown before either enrichment path is attempted.
+        self._enrich_active_person_faces()
         self._person_service.enrich_reference_updates(
             self._person_recovery.drain_reference_updates()
         )
@@ -1020,6 +1023,9 @@ class RuntimeWorker(QObject):
                 if self._person_face_recognition is not None:
                     self._person_face_recognition.forget_tracks(old_track_ids)
                 self._face_cache.forget(old_track_ids)
+                for key in tuple(self._face_enrichment_observation_frames):
+                    if key[1] in target_ids:
+                        self._face_enrichment_observation_frames.pop(key, None)
             for target in expired:
                 LOGGER.info(
                     "SESSION_TARGET_EXPIRED domain=%s target_id=%d "
@@ -1636,11 +1642,16 @@ class RuntimeWorker(QObject):
     @pyqtSlot()
     def clear_session(self) -> None:
         person_ids = tuple(self._person_manager.targets)
-        self._person_gallery.detach_all_session_targets(person_ids)
+        for target_id in person_ids:
+            self._person_service.detach_session_target(target_id)
         self._person_manager.clear()
         self._person_recognition.notify_gallery_changed()
+        if self._person_face_recovery is not None:
+            self._person_face_recovery.forget_targets(person_ids)
         if self._person_face_recognition is not None:
             self._person_face_recognition.notify_gallery_changed()
+        self._face_cache.clear()
+        self._face_enrichment_observation_frames.clear()
         vehicle_ids = tuple(self._vehicle_manager.targets)
         self._vehicle_service.detach_all_session_targets(vehicle_ids)
         self._vehicle_manager.clear()
@@ -1660,7 +1671,17 @@ class RuntimeWorker(QObject):
         del batch
         values = [int(ids)] if isinstance(ids, int) else [int(value) for value in ids]
         service = self._person_service if domain == "person" else self._vehicle_service
-        service.remove_many(values)
+        deleted = service.remove_many(values)
+        if domain == "person":
+            deleted_ids = set(deleted)
+            for key in tuple(self._face_enrichment_observation_frames):
+                if key[0] in deleted_ids:
+                    self._face_enrichment_observation_frames.pop(key, None)
+            self._person_recognition.notify_gallery_changed()
+            if self._person_face_recovery is not None:
+                self._person_face_recovery.notify_gallery_changed()
+            if self._person_face_recognition is not None:
+                self._person_face_recognition.notify_gallery_changed()
         self._publish_gallery_rows()
         self.gallery_mutation_done.emit("数据库已更新")
 

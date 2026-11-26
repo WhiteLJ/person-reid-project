@@ -210,12 +210,24 @@ class VehicleGalleryPersistenceService:
                 self._post_recovery_blocked.discard(target_id)
                 self._stable_active_frames.pop(target_id, None)
 
+        # Recovery is authoritative even if the service did not receive the
+        # intermediate LOST snapshot.  This also covers explicitly enrolled
+        # Vehicle targets, whose normal enrollment path intentionally clears
+        # the cooldown until the next recovery.
+        for target_id, target in targets_by_id.items():
+            if target.last_recovery_frame == frame_index:
+                self._post_recovery_blocked.add(target_id)
+                self._stable_active_frames[target_id] = 0
+
         for target_id in list(self._post_recovery_blocked):
             target = targets_by_id[target_id]
-            if target.state is not TargetState.ACTIVE or target.missing_frames > 0:
+            # A recovery can complete in the same frame in which the target
+            # was marked LOST.  Recovery itself must start the cooldown even
+            # when this service never observed the intermediate LOST state.
+            if target.last_recovery_frame == frame_index:
                 self._stable_active_frames[target_id] = 0
                 continue
-            if target.last_recovery_frame == frame_index:
+            if target.state is not TargetState.ACTIVE or target.missing_frames > 0:
                 self._stable_active_frames[target_id] = 0
                 continue
             stable_frames = self._stable_active_frames.get(target_id, 0) + 1

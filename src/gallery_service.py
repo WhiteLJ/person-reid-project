@@ -276,6 +276,15 @@ class GalleryPersistenceService:
 
         for target_id in self._explicitly_enrolled_target_ids:
             target = targets_by_id[target_id]
+            # Recovery is authoritative for starting the cooldown.  It may
+            # happen in the same frame as ACTIVE -> LOST -> ACTIVE, so this
+            # check must precede the state check and cannot depend on having
+            # observed LOST on an earlier call.
+            if target.last_recovery_frame == frame_index:
+                self._post_recovery_blocked.add(target_id)
+                self._stable_active_frames[target_id] = 0
+                continue
+
             if target.state is not TargetState.ACTIVE:
                 self._post_recovery_blocked.add(target_id)
                 self._stable_active_frames[target_id] = 0
@@ -289,10 +298,6 @@ class GalleryPersistenceService:
             if target.missing_frames > 0:
                 self._stable_active_frames[target_id] = 0
                 continue
-            if target.last_recovery_frame == frame_index:
-                self._stable_active_frames[target_id] = 0
-                continue
-
             stable_frames = self._stable_active_frames.get(target_id, 0) + 1
             stable_frames = min(
                 stable_frames,
@@ -430,6 +435,7 @@ class GalleryPersistenceService:
         self._explicitly_enrolled_target_ids.discard(target_id)
         self._post_recovery_blocked.discard(target_id)
         self._stable_active_frames.pop(target_id, None)
+        self._runtime_targets_by_id.pop(target_id, None)
         return detached
 
     def _mark_explicit_enrollment(self, target_id: int) -> None:
@@ -448,6 +454,7 @@ class GalleryPersistenceService:
         """Delete a person from disk first, then remove it from memory."""
 
         in_memory = self.gallery.get(person_id)
+        target_id = self.gallery.session_target_for_person_id(person_id)
         deleted = self.repository.delete_person(person_id)
         if not deleted:
             if in_memory is not None:
@@ -456,6 +463,11 @@ class GalleryPersistenceService:
                 )
             return False
         self.gallery.remove(person_id)
+        if target_id is not None:
+            self._explicitly_enrolled_target_ids.discard(target_id)
+            self._post_recovery_blocked.discard(target_id)
+            self._stable_active_frames.pop(target_id, None)
+            self._runtime_targets_by_id.pop(target_id, None)
         return True
 
     def remove_many(self, person_ids: Iterable[int]) -> tuple[int, ...]:
@@ -472,6 +484,7 @@ class GalleryPersistenceService:
                 self._explicitly_enrolled_target_ids.discard(target_id)
                 self._post_recovery_blocked.discard(target_id)
                 self._stable_active_frames.pop(target_id, None)
+                self._runtime_targets_by_id.pop(target_id, None)
         return deleted
 
     def clear(self) -> None:
@@ -479,3 +492,7 @@ class GalleryPersistenceService:
 
         self.repository.clear()
         self.gallery.clear()
+        self._explicitly_enrolled_target_ids.clear()
+        self._post_recovery_blocked.clear()
+        self._stable_active_frames.clear()
+        self._runtime_targets_by_id.clear()
