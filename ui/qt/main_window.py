@@ -117,43 +117,30 @@ class QtMainWindow(QMainWindow):
 
     def _build_main_page(self) -> None:
         root = QVBoxLayout(self.main_page)
-        root.setContentsMargins(16, 12, 16, 12)
+        root.setContentsMargins(8, 8, 8, 8)
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(10)
+        toolbar.setSpacing(8)
         self.select_button = QPushButton("\u6846\u9009")
         self.remove_button = QPushButton("\u64a4\u9500")
         self.database_button = QPushButton("\u6570\u636e\u5e93")
         self.minimize_button = QPushButton("\u6700\u5c0f\u5316")
         self.quit_button = QPushButton("\u9000\u51fa")
-        for button in (self.select_button, self.remove_button, self.database_button):
+        for button in (
+            self.select_button,
+            self.remove_button,
+            self.database_button,
+            self.minimize_button,
+            self.quit_button,
+        ):
             button_font = QFont(button.font())
-            button_font.setPointSize(20)
+            button_font.setPointSize(17)
             button.setFont(button_font)
-            button.setMinimumHeight(64)
+            button.setMinimumHeight(56)
             button.setSizePolicy(
                 QSizePolicy.Policy.Expanding,
                 QSizePolicy.Policy.Fixed,
             )
             toolbar.addWidget(button, 1)
-        window_controls = QWidget(self.main_page)
-        window_controls_layout = QHBoxLayout(window_controls)
-        window_controls_layout.setContentsMargins(0, 0, 0, 0)
-        window_controls_layout.setSpacing(10)
-        for button in (self.minimize_button, self.quit_button):
-            button_font = QFont(button.font())
-            button_font.setPointSize(18)
-            button.setFont(button_font)
-            button.setMinimumHeight(64)
-            button.setSizePolicy(
-                QSizePolicy.Policy.Expanding,
-                QSizePolicy.Policy.Fixed,
-            )
-            window_controls_layout.addWidget(button, 1)
-        window_controls.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
-        toolbar.addWidget(window_controls, 1)
         self.select_button.setCheckable(True)
         self.remove_button.setCheckable(True)
         active_style = "QPushButton:checked { background-color: #2f75b5; color: white; }"
@@ -162,14 +149,14 @@ class QtMainWindow(QMainWindow):
         root.addLayout(toolbar)
         self.video_canvas = VideoCanvas()
         content_layout = QHBoxLayout()
-        content_layout.setSpacing(12)
+        content_layout.setSpacing(8)
         content_layout.addWidget(self.video_canvas, 1)
         self.activity_feed = ActivityFeed(
             max_events=self.config.activity_feed.max_events,
             alarm_flash_seconds=self.config.activity_feed.alarm_flash_seconds,
             alarm_flash_interval_ms=self.config.activity_feed.alarm_flash_interval_ms,
         )
-        content_layout.addWidget(self.activity_feed)
+        content_layout.addWidget(self.activity_feed, 0)
         root.addLayout(content_layout, 1)
         self.status_label = QLabel("\u6b63\u5728\u542f\u52a8...")
         self.status_label.setMinimumHeight(28)
@@ -191,6 +178,31 @@ class QtMainWindow(QMainWindow):
         self.appearance_log_page.refreshRequested.connect(
             self.refreshAppearanceLogRequested.emit
         )
+        self._update_responsive_layout()
+
+    def _update_responsive_layout(self) -> None:
+        """Keep the activity feed bounded and the video area expanding."""
+
+        if hasattr(self, "activity_feed"):
+            self.activity_feed.set_responsive_width(self.width())
+        if not hasattr(self, "select_button"):
+            return
+        point_size = 19 if self.width() >= 1400 else 17
+        for button in (
+            self.select_button,
+            self.remove_button,
+            self.database_button,
+            self.minimize_button,
+            self.quit_button,
+        ):
+            font = QFont(button.font())
+            font.setPointSize(point_size)
+            button.setFont(font)
+            button.setMinimumHeight(58 if self.width() >= 1400 else 56)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._update_responsive_layout()
+        super().resizeEvent(event)
 
     def _runtime_ready(self) -> None:
         self._set_status("\u8fd0\u884c\u4e2d")
@@ -345,15 +357,37 @@ class QtMainWindow(QMainWindow):
         if domain not in {"person", "vehicle"}:
             return
         default_directory = Path(__file__).resolve().parents[2] / "file"
-        initial_directory = str(default_directory) if default_directory.is_dir() else ""
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "\u8bfb\u53d6\u5916\u90e8\u6587\u4ef6",
-            initial_directory,
-            "Images (*.jpg *.jpeg *.png *.bmp *.webp)",
+        dialog = QFileDialog(self)
+        dialog.setWindowTitle("\u8bfb\u53d6\u5916\u90e8\u6587\u4ef6")
+        dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+        dialog.setNameFilter("Images (*.jpg *.jpeg *.png *.bmp *.webp)")
+        dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        if default_directory.is_dir():
+            dialog.setDirectory(str(default_directory))
+        self._prepare_file_dialog(dialog)
+        if dialog.exec() == QFileDialog.DialogCode.Accepted:
+            selected = dialog.selectedFiles()
+            if selected:
+                self.importGalleryFileRequested.emit(domain, selected[0])
+
+    def _prepare_file_dialog(self, dialog: QFileDialog) -> None:
+        """Make the external-image dialog usable on the 1024x768 Atlas screen."""
+
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else None
+        available_width = available.width() if available is not None else 1024
+        available_height = available.height() if available is not None else 768
+        width = max(320, min(900, available_width - 80))
+        height = max(360, min(650, available_height - 80))
+        dialog.setMinimumSize(width, height)
+        dialog.resize(width, height)
+        font = QFont(dialog.font())
+        font.setPointSize(16)
+        dialog.setFont(font)
+        dialog.setStyleSheet(
+            "QPushButton { min-width: 120px; min-height: 44px; "
+            "font-size: 16pt; }"
         )
-        if path:
-            self.importGalleryFileRequested.emit(domain, path)
 
     def _gallery_rows_ready(self, records: tuple[GalleryRecordDTO, ...]) -> None:
         self.gallery_page.set_records(records)
@@ -394,13 +428,41 @@ class QtMainWindow(QMainWindow):
         self._request_shutdown()
 
     def _confirm_quit(self) -> None:
-        if QMessageBox.question(
-            self,
-            "\u9000\u51fa",
-            "\u786e\u8ba4\u9000\u51fa\u7a0b\u5e8f\u5417?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes:
+        if self._ask_exit_confirmation() == QMessageBox.StandardButton.Yes:
             self._request_shutdown()
+
+    def _ask_exit_confirmation(self) -> QMessageBox.StandardButton:
+        """Show the same large exit confirmation for button and window-close exits."""
+
+        box = QMessageBox(self)
+        box.setWindowTitle("\u9000\u51fa")
+        box.setText("\u786e\u8ba4\u9000\u51fa\u7a0b\u5e8f\u5417?")
+        # Do not reserve a left-side icon column: it shifts the message label
+        # to the right even when the label itself is center-aligned.
+        box.setIcon(QMessageBox.Icon.NoIcon)
+        message_label = box.findChild(QLabel, "qt_msgbox_label")
+        if message_label is not None:
+            message_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else None
+        available_width = available.width() if available is not None else 1024
+        available_height = available.height() if available is not None else 768
+        width = max(360, min(560, available_width - 80))
+        height = max(180, min(280, available_height - 80))
+        box.setMinimumSize(width, height)
+        box.resize(width, height)
+        font = QFont(box.font())
+        font.setPointSize(18)
+        box.setFont(font)
+        box.setStyleSheet(
+            "QLabel { min-width: 420px; font-size: 18pt; } "
+            "QPushButton { min-width: 120px; min-height: 50px; "
+            "font-size: 18pt; }"
+        )
+        return box.exec()
 
     def _request_shutdown(self) -> None:
         if self._shutdown_requested:
@@ -417,12 +479,7 @@ class QtMainWindow(QMainWindow):
         if self._shutdown_requested:
             event.accept()
             return
-        if QMessageBox.question(
-            self,
-            "\u9000\u51fa",
-            "\u786e\u8ba4\u9000\u51fa\u7a0b\u5e8f\u5417?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes:
+        if self._ask_exit_confirmation() == QMessageBox.StandardButton.Yes:
             self._request_shutdown()
             event.accept()
         else:

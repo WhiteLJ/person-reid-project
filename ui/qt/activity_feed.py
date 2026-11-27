@@ -196,8 +196,12 @@ class ActivityFeed(QWidget):
         self.alarm_flash_interval_ms = int(alarm_flash_interval_ms)
         self._events: list[ActivityEventDTO] = []
         self._cards: list[ActivityCard] = []
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(220)
         self.setMaximumWidth(400)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Expanding,
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 0, 0, 0)
@@ -224,6 +228,15 @@ class ActivityFeed(QWidget):
         self.scroll_area.setWidget(self._card_container)
         root.addWidget(self.scroll_area, 1)
         self._update_title()
+
+    def set_responsive_width(self, available_width: int) -> int:
+        """Set a bounded feed width while keeping the video area expanding."""
+
+        width = max(220, min(320, int(max(1, available_width) * 0.25)))
+        self.setMinimumWidth(220)
+        self.setMaximumWidth(400)
+        self.setFixedWidth(width)
+        return width
 
     @property
     def events(self) -> tuple[ActivityEventDTO, ...]:

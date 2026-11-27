@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,10 @@ class VideoCanvas(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setMinimumSize(320, 240)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._source_bgr: np.ndarray | None = None
         self._image: QImage | None = None
@@ -129,7 +133,7 @@ class VideoCanvas(QWidget):
             self.width(),
             self.height(),
             scale,
-            0.0,
+            (self.width() - display_width) / 2.0,
             (self.height() - display_height) / 2.0,
         )
 

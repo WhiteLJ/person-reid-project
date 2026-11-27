@@ -8,7 +8,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PyQt6.QtCore import QRectF, Qt
-    from PyQt6.QtWidgets import QAbstractItemView, QApplication, QLabel, QMainWindow
+    from PyQt6.QtWidgets import (
+        QAbstractItemView,
+        QApplication,
+        QLabel,
+        QMainWindow,
+        QSizePolicy,
+    )
     from src.config import load_config
     from ui.qt.activity_feed import ActivityFeed
     from ui.qt.appearance_log_page import AppearanceLogPage
@@ -34,6 +40,17 @@ class QtMVP10Tests(unittest.TestCase):
         self.assertAlmostEqual(point[0], 500)
         self.assertAlmostEqual(point[1], 500)
         self.assertEqual(transform.widget_roi_to_source(QRectF(250, 375, 500, 250), (1080, 1920, 3)), (480, 300, 1440, 780))
+
+    def test_horizontal_letterbox_is_centered_and_round_trips(self) -> None:
+        transform = CanvasTransform(1024, 768, 1600, 600, 600 / 768, 400, 0)
+        self.assertAlmostEqual(transform.offset_x, 400)
+        self.assertAlmostEqual(transform.offset_y, 0)
+        roi = (100, 120, 700, 620)
+        widget_roi = transform.source_roi_to_widget(roi)
+        self.assertEqual(
+            transform.widget_roi_to_source(widget_roi, (768, 1024, 3)),
+            roi,
+        )
 
     def test_gallery_model_has_plate_column_and_placeholder(self) -> None:
         model = GalleryTableModel()
@@ -83,6 +100,8 @@ class QtMVP10Tests(unittest.TestCase):
         self.assertEqual(canvas.source_frame.shape, frame.shape)
         self.assertIsNotNone(canvas.transform)
         self.assertEqual(canvas.transform.offset_x, 0.0)
+        self.assertEqual(canvas.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Expanding)
+        self.assertEqual(canvas.sizePolicy().verticalPolicy(), QSizePolicy.Policy.Expanding)
 
     def test_formal_window_has_one_qmainwindow_and_split_window_controls(self) -> None:
         window = QtMainWindow(load_config("config/config.yaml"), start_worker=False)
@@ -101,20 +120,26 @@ class QtMVP10Tests(unittest.TestCase):
             ["\u6846\u9009", "\u64a4\u9500", "\u6570\u636e\u5e93", "\u6700\u5c0f\u5316", "\u9000\u51fa"],
         )
         self.assertEqual(window.stack.count(), 3)
-        self.assertEqual(window.select_button.font().pointSize(), 20)
-        self.assertGreaterEqual(window.select_button.minimumHeight(), 64)
-        self.assertEqual(window.minimize_button.font().pointSize(), 18)
-        self.assertGreaterEqual(window.minimize_button.minimumHeight(), 64)
-        window.resize(1200, 800)
+        self.assertEqual(window.select_button.font().pointSize(), 17)
+        self.assertGreaterEqual(window.select_button.minimumHeight(), 56)
+        self.assertEqual(window.minimize_button.font().pointSize(), 17)
+        self.assertGreaterEqual(window.minimize_button.minimumHeight(), 56)
+        window.resize(1024, 768)
         window.show()
         self.app.processEvents()
-        large_widths = [
+        button_widths = [
             button.width()
-            for button in (window.select_button, window.remove_button, window.database_button)
+            for button in (
+                window.select_button,
+                window.remove_button,
+                window.database_button,
+                window.minimize_button,
+                window.quit_button,
+            )
         ]
-        small_widths = [window.minimize_button.width(), window.quit_button.width()]
-        self.assertLessEqual(max(large_widths) - min(large_widths), 2)
-        self.assertLessEqual(max(small_widths) - min(small_widths), 2)
+        self.assertLessEqual(max(button_widths) - min(button_widths), 2)
+        self.assertLess(window.activity_feed.width(), 320)
+        self.assertGreater(window.video_canvas.width(), window.activity_feed.width())
         shutdown_requests = []
         window.shutdownRequested.connect(lambda: shutdown_requests.append(True))
         window.minimize_button.click()
@@ -257,6 +282,10 @@ class QtMVP10Tests(unittest.TestCase):
 
     def test_activity_feed_is_bounded_newest_first_and_not_persistent(self) -> None:
         feed = ActivityFeed(max_events=3)
+        self.assertEqual(feed.minimumWidth(), 220)
+        self.assertEqual(feed.maximumWidth(), 400)
+        self.assertEqual(feed.set_responsive_width(1024), 256)
+        self.assertEqual(feed.width(), 256)
         for index in range(4):
             feed.add_event(
                 ActivityEventDTO(
