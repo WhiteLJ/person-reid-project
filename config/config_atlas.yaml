@@ -73,7 +73,7 @@ face_identity:
   recognition_confirmation_hits: 1
   inference_interval_frames: 5
   cache_max_age_frames: 15
-  negative_cache_frames: 10
+  negative_cache_frames: 5
   pending_max_age_frames: 30
   max_live_tracks_per_frame: 1
   active_enrichment_interval_frames: 50
@@ -82,16 +82,16 @@ face_identity:
   face_dominant_height_ratio: 0.35
 
 reid_recovery:
-  lost_grace_frames: 5
+  lost_grace_frames: 4
   reference_update_interval_frames: 15
-  recovery_interval_frames: 2
+  recovery_interval_frames: 1
   max_reference_embeddings: 8
   # Conservative engineering starting values based on the current test video;
   # these are not universal optima.
-  recovery_threshold: 0.85
+  recovery_threshold: 0.83
   recovery_margin: 0.05
   reference_update_threshold: 0.80
-  recovery_reference_support_threshold: 0.80
+  recovery_reference_support_threshold: 0.78
   recovery_reference_support_top_k: 3
   recovery_min_track_age_frames: 2
   recovery_confirmation_hits: 2
@@ -133,14 +133,14 @@ vehicle_reid:
 
 vehicle_recovery:
   # Engineering starting values; recalibrate for the deployment site.
-  lost_grace_frames: 5
+  lost_grace_frames: 4
   reference_update_interval_frames: 15
-  recovery_interval_frames: 2
+  recovery_interval_frames: 1
   max_reference_embeddings: 8
-  recovery_threshold: 0.60
+  recovery_threshold: 0.59
   recovery_margin: 0.08
   reference_update_threshold: 0.55
-  recovery_reference_support_threshold: 0.55
+  recovery_reference_support_threshold: 0.54
   recovery_reference_support_top_k: 3
   recovery_min_track_age_frames: 2
   recovery_confirmation_hits: 2
@@ -157,24 +157,24 @@ vehicle_reid_quality:
 
 gallery_recognition:
   enabled: true
-  recognition_interval_frames: 3
-  min_track_age_frames: 3
-  recognition_threshold: 0.80
+  recognition_interval_frames: 2
+  min_track_age_frames: 2
+  recognition_threshold: 0.78
   recognition_margin: 0.05
   confirmation_hits: 2
   recognition_candidates_per_frame: 3
-  unmatched_retry_interval_frames: 5
+  unmatched_retry_interval_frames: 3
 
 vehicle_gallery_recognition:
   # Engineering starting values; recalibrate for the deployment site.
   enabled: true
-  recognition_interval_frames: 2
+  recognition_interval_frames: 1
   min_track_age_frames: 2
-  recognition_threshold: 0.60
+  recognition_threshold: 0.59
   recognition_margin: 0.08
   confirmation_hits: 2
   recognition_candidates_per_frame: 1
-  unmatched_retry_interval_frames: 5
+  unmatched_retry_interval_frames: 3
 
 database:
   path: "database/person_reid.db"

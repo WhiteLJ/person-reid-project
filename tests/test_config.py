@@ -214,30 +214,37 @@ class ConfigTests(unittest.TestCase):
             Path("weights/atlas/osnet_x0_25.om").resolve(),
         )
         self.assertEqual(config.ascend.reid_dynamic_batches, (1, 2, 4, 8))
-        self.assertEqual(config.reid_recovery.recovery_threshold, 0.85)
-        self.assertEqual(config.reid_recovery.recovery_interval_frames, 2)
+        self.assertEqual(config.reid_recovery.recovery_threshold, 0.83)
+        self.assertEqual(config.reid_recovery.recovery_interval_frames, 1)
         self.assertEqual(config.reid_recovery.recovery_min_track_age_frames, 2)
         self.assertEqual(
-            config.reid_recovery.recovery_reference_support_threshold, 0.80
+            config.reid_recovery.recovery_reference_support_threshold, 0.78
         )
         self.assertEqual(config.reid_recovery.recovery_reference_support_top_k, 3)
         self.assertEqual(config.reid_recovery.recovery_candidates_per_frame, 3)
         self.assertEqual(config.session_target.lost_retention_seconds, 600.0)
-        self.assertEqual(config.gallery_recognition.recognition_threshold, 0.80)
-        self.assertEqual(config.gallery_recognition.recognition_interval_frames, 3)
-        self.assertEqual(config.gallery_recognition.min_track_age_frames, 3)
+        self.assertEqual(config.gallery_recognition.recognition_threshold, 0.78)
+        self.assertEqual(config.gallery_recognition.recognition_interval_frames, 2)
+        self.assertEqual(config.gallery_recognition.min_track_age_frames, 2)
         self.assertEqual(config.gallery_recognition.recognition_candidates_per_frame, 3)
-        self.assertEqual(config.gallery_recognition.unmatched_retry_interval_frames, 5)
-        self.assertEqual(config.vehicle_recovery.recovery_interval_frames, 2)
+        self.assertEqual(config.gallery_recognition.unmatched_retry_interval_frames, 3)
+        self.assertEqual(config.vehicle_recovery.recovery_interval_frames, 1)
         self.assertEqual(config.vehicle_recovery.recovery_min_track_age_frames, 2)
+        self.assertEqual(config.vehicle_recovery.recovery_threshold, 0.59)
         self.assertEqual(
-            config.vehicle_gallery_recognition.recognition_interval_frames, 2
+            config.vehicle_recovery.recovery_reference_support_threshold, 0.54
+        )
+        self.assertEqual(
+            config.vehicle_gallery_recognition.recognition_interval_frames, 1
         )
         self.assertEqual(
             config.vehicle_gallery_recognition.min_track_age_frames, 2
         )
         self.assertEqual(
-            config.vehicle_gallery_recognition.unmatched_retry_interval_frames, 5
+            config.vehicle_gallery_recognition.unmatched_retry_interval_frames, 3
+        )
+        self.assertEqual(
+            config.vehicle_gallery_recognition.recognition_threshold, 0.59
         )
         self.assertTrue(config.vehicle_plate.enabled)
         self.assertEqual(config.vehicle_plate.min_inference_interval_ms, 500)
